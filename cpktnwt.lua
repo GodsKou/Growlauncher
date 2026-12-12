@@ -2,23 +2,101 @@ pref = require("preferences")
 pref:new("KouProjectConfig")
 pref:load()
 
+-- Centralized preference helpers: normalize values and save every update.
+local function prefGetSafe(key, default)
+    local ok, value = pcall(function() return pref:get(key, default) end)
+    if ok and value ~= nil then return value end
+    return default
+end
+
+local function prefBool(key, default)
+    local value = prefGetSafe(key, default)
+    if value == true or value == 1 then return true end
+    if value == false or value == 0 or value == nil then return false end
+    if type(value) == "string" then
+        local v = value:lower():match("^%s*(.-)%s*$")
+        if v == "1" or v == "true" or v == "yes" or v == "on" then return true end
+        if v == "0" or v == "false" or v == "no" or v == "off" or v == "" then return false end
+    end
+    return default == true
+end
+
+local function prefSetSafe(key, value)
+    local ok, err = pcall(function()
+        pref:set(key, value)
+        pref:save()
+    end)
+    if not ok then
+        if type(log) == "function" then
+            log("`4[Preferences] Gagal menyimpan " .. tostring(key) .. ": " .. tostring(err))
+        end
+        return false
+    end
+    return true
+end
+
+-- World 2 destination (saved independently from the other menu settings).
+local savedWorld2 = tostring(prefGetSafe("saved_world_2", "") or "")
+
+-- Parse destinations in the format world|doorID.
+local function parseWarpDestination(destination)
+    local raw = tostring(destination or ""):gsub("^%s*(.-)%s*$", "%1")
+    if raw == "" or raw:find("[%c]") then return nil, nil end
+    local worldName, doorID = raw:match("^([^|]+)|([^|]+)$")
+    if not worldName then
+        worldName = raw
+    else
+        worldName = worldName:gsub("^%s*(.-)%s*$", "%1")
+        doorID = doorID:gsub("^%s*(.-)%s*$", "%1")
+        if doorID == "" then return nil, nil end
+    end
+    if worldName == "" then return nil, nil end
+    return worldName, doorID
+end
+
+-- Keep the optional door suffix in the join request so the game enters
+-- the requested door directly after resolving the world destination.
+local function warpDestination(destination, label)
+    local worldName, doorID = parseWarpDestination(destination)
+    if not worldName then
+        ontext("`4" .. tostring(label or "World") .. " is not configured correctly.")
+        return false
+    end
+    local target = worldName .. (doorID and ("|" .. doorID) or "")
+    if type(growtopia) == "table" and type(growtopia.warpTo) == "function" then
+        local ok, err = pcall(function() growtopia.warpTo(target) end)
+        if ok then
+            ontext("`2Teleporting to `w" .. target)
+            return true
+        end
+        log("`4[Warp] warpTo gagal: " .. tostring(err))
+    end
+    if type(SendPacket) == "function" then
+        SendPacket(3, "action|join_request\nname|" .. target .. "\ninvitedWorld|0")
+        ontext("`2Teleport request: `w" .. target)
+        return true
+    end
+    ontext("`4Teleport API is unavailable.")
+    return false
+end
+
 -- Chat Prefix configuration (autosaved)
-local chatPrefixEnabled = pref:get("chat_prefix_enabled", true) == true
-local chatPrefixLeft = pref:get("chat_prefix_left", true) == true
-local chatPrefixRight = pref:get("chat_prefix_right", false) == true
-local chatPrefixRandomColor = pref:get("chat_prefix_random_color", false) == true
-local chatPrefixText = tostring(pref:get("chat_prefix_text", "`b[KOU]") or "`b[KOU]")
-local chatAutoMeEnabled = pref:get("chat_auto_me_enabled", false) == true
+local chatPrefixEnabled = prefBool("chat_prefix_enabled", true)
+local chatPrefixLeft = prefBool("chat_prefix_left", true)
+local chatPrefixRight = prefBool("chat_prefix_right", false)
+local chatPrefixRandomColor = prefBool("chat_prefix_random_color", false)
+local chatPrefixText = tostring(prefGetSafe("chat_prefix_text", "`b[KOU]") or "`b[KOU]")
+local chatAutoMeEnabled = prefBool("chat_auto_me_enabled", false)
 local chatPrefixSending = false
 
 local function saveChatPrefixConfig()
     local ok, err = pcall(function()
-        pref:set("chat_prefix_enabled", chatPrefixEnabled)
-        pref:set("chat_prefix_left", chatPrefixLeft)
-        pref:set("chat_prefix_right", chatPrefixRight)
-        pref:set("chat_prefix_random_color", chatPrefixRandomColor)
-        pref:set("chat_prefix_text", chatPrefixText)
-        pref:set("chat_auto_me_enabled", chatAutoMeEnabled)
+        prefSetSafe("chat_prefix_enabled", chatPrefixEnabled)
+        prefSetSafe("chat_prefix_left", chatPrefixLeft)
+        prefSetSafe("chat_prefix_right", chatPrefixRight)
+        prefSetSafe("chat_prefix_random_color", chatPrefixRandomColor)
+        prefSetSafe("chat_prefix_text", chatPrefixText)
+        prefSetSafe("chat_auto_me_enabled", chatAutoMeEnabled)
         pref:save()
     end)
     if not ok then
@@ -150,19 +228,58 @@ local function GetPlayerListSafe()
     end
     return players
 end
-growz_enabled = pref:get("growz_enabled", false)
-saveworldsaved = pref:get("save_world", "")
-speed_growz = pref:get("speed_growz", 3)
-antilag = pref:get("antilag", false)
-fastdrop = pref:get("fastdrop", false)
-fasttake = pref:get("fasttake", false)
-noparticle = pref:get("noparticle", false)
-blink_color = pref:get("blink_color", false)
-world_collect_drop_logs_enabled = pref:get("world_collect_drop_logs_enabled", true) == true
+growz_enabled = prefBool("growz_enabled", false)
+saveworldsaved = tostring(prefGetSafe("save_world", "") or "")
+speed_growz = tonumber(prefGetSafe("speed_growz", 3)) or 3
+speed_growz = math.max(0, math.min(8, speed_growz))
+local function normalizePrefBool(value, default)
+    if value == true or value == 1 then return true end
+    if value == false or value == 0 then return false end
+    if type(value) == "string" then
+        local v = value:lower():match("^%s*(.-)%s*$")
+        if v == "true" or v == "1" or v == "yes" or v == "on" then return true end
+        if v == "false" or v == "0" or v == "no" or v == "off" or v == "" then return false end
+    end
+    return default == true
+end
+
+local function readPrefBool(key, default)
+    local ok, value = pcall(function() return prefGetSafe(key, default) end)
+    if not ok then
+        log("`4[Antilag] Gagal membaca preference: " .. tostring(value))
+        return default == true
+    end
+    return normalizePrefBool(value, default)
+end
+
+local function saveAntiLagPref(value)
+    local enabled = normalizePrefBool(value, false)
+    local ok, err = pcall(function()
+        -- Save both the internal key and the JSON alias used by autosave.
+        prefSetSafe("antilag", enabled)
+        prefSetSafe("cheat_antilag", enabled)
+        pref:save()
+    end)
+    if not ok then
+        log("`4[Antilag] Gagal menyimpan preference: " .. tostring(err))
+        return false
+    end
+    return true
+end
+
+antilag = readPrefBool("antilag", readPrefBool("cheat_antilag", false))
+
+fastdrop = prefBool("fastdrop", false)
+fasttake = prefBool("fasttake", false)
+punch_collect_enabled = false
+abcdNoCollect = false
+noparticle = prefBool("noparticle", false)
+blink_color = prefBool("blink_color", false)
+world_collect_drop_logs_enabled = prefBool("world_collect_drop_logs_enabled", true)
 local relogWorld = nil
 local relogPending = false
 local checklist = {
-    blinkMode = pref:get("checklist_blinkMode", false) == true
+    blinkMode = prefBool("checklist_blinkMode", false)
 }
 local blinkThreadRunning = false
 local function applyChecklistBlink()
@@ -180,7 +297,7 @@ local function applyChecklistBlink()
 end
 local function saveChecklist()
     local ok, err = pcall(function()
-        pref:set("checklist_blinkMode", checklist.blinkMode)
+        prefSetSafe("checklist_blinkMode", checklist.blinkMode)
         pref:save()
     end)
     if not ok then
@@ -272,7 +389,7 @@ modmeno = [[
             "expandable": true,
             "list_child": [
                 {
-                    "text": "Speed Growz",
+                    "text": "GROWZ SPEED",
                     "type": "slider",
                     "min": 0,
                     "max": 8,
@@ -315,6 +432,22 @@ modmeno = [[
         },
         {
             "type": "toggle",
+            "text": "Punch Collect",
+            "description": "Collect nearby floating items when punching",
+            "default": ]] .. tostring(punch_collect_enabled) .. [[,
+            "alias": "punch_collect_toggle",
+            "autosave": false
+        },
+        {
+            "type": "toggle",
+            "text": "No Collect",
+            "description": "Block item pickup packets (type 11)",
+            "default": ]] .. tostring(abcdNoCollect) .. [[,
+            "alias": "no_collect_toggle",
+            "autosave": false
+        },
+        {
+            "type": "toggle",
             "text": "Fast Take",
             "description": "Instantly picks up items without delay",
             "default": ]] .. tostring(fasttake) .. [[
@@ -337,16 +470,10 @@ csnmeno = [[
         {
             "type": "dropdown",
             "value": "[\"NUMBER ONLY\",\"FAST WHEEL\",\"REME\",\"LEME\",\"LEWA\"]",
-            "default": 0,
+            "default": ]] .. tostring(math.max(0, math.min(4, tonumber(prefGetSafe("game_mode", 0)) or 0))) .. [[,
             "alias": "game_mode",
             "text": "CSN MODE",
             "description": "Select game mode"
-        },
-        {
-            "type": "labelapp",
-            "icon": "LocationOn",
-            "text": "WORLD SETTINGS",
-            "description": "Configure your saved destination"
         },
         {
             "type": "input_string",
@@ -362,6 +489,21 @@ csnmeno = [[
             "text": "Warp To Save",
             "icon": "Bolt",
             "alias": "wptosave"
+        },
+        {
+            "type": "input_string",
+            "alias": "save_world_2",
+            "text": "SAVE WORLD 2",
+            "default": "]] .. savedWorld2 .. [[",
+            "icon": "LocationOn",
+            "label": "World 2 Name",
+            "placeholder": "WORLDNAME"
+        },
+        {
+            "type": "button",
+            "text": "Teleport World 2",
+            "icon": "Bolt",
+            "alias": "warp_world_2"
         },
         {
             "type": "labelapp",
@@ -533,6 +675,15 @@ logsmeno = [[
     ]
 }
 ]]
+-- Restore saved toggle states BEFORE registering the JSON module.
+-- addIntoModule() reads the JSON immediately, so changing defaults later has no UI effect.
+local initialVisualGemsMode = prefBool("visual_gems_mode_enabled", false)
+local initialGemsRepeat = prefBool("gems_repeat_enabled", false)
+bjmeno = bjmeno:gsub('"default": false,%s*"alias": "scan_gems"',
+    '"default": ' .. tostring(initialVisualGemsMode) .. ',\n            "alias": "scan_gems"')
+bjmeno = bjmeno:gsub('"default": false,%s*"alias": "scan_gems_repeat"',
+    '"default": ' .. tostring(initialGemsRepeat) .. ',\n            "alias": "scan_gems_repeat"')
+
 require("IniEy")
 addCategory("KOU PROJECT", "settings")
 addIntoModule(modmeno, "KOU PROJECT")
@@ -721,7 +872,10 @@ local function show_world_logs(query)
     d = d .. "add_button|btn_world_logs_back|`wBack to Menu|\nend_dialog|logs_view|Close||\n"
     dialog(d)
 end
-spin_mode = "FAST WHEEL"
+local initialGameMode = tonumber(prefGetSafe("game_mode", 0)) or 0
+if initialGameMode < 0 or initialGameMode > 4 then initialGameMode = 0 end
+local savedSpinModes = {"NUMBERONLY", "FAST WHEEL", "REME", "LEME", "LEWA"}
+spin_mode = savedSpinModes[initialGameMode + 1]
 spintext = nil
 uidplayer = nil
 GTPS = true
@@ -795,11 +949,22 @@ local gemsrightx7
 local gemsrighty7
 local gemsrightx8
 local gemsrighty8
+
+local function saveGemToggleConfig()
+    local ok, err = pcall(function()
+        prefSetSafe("visual_gems_mode_enabled", visual_gems_mode == true)
+        prefSetSafe("gems_repeat_enabled", gemsrepeat == true)
+        pref:save()
+    end)
+    if not ok then log("`4[Gems] AutoSave error: " .. tostring(err)) end
+    return ok
+end
+
 Aount = betwl
 data ={}
 taxset = "5"
 saved_tax = 0
-local savedWeather = tonumber(pref:get("saved_weather", nil))
+local savedWeather = tonumber(prefGetSafe("saved_weather", nil))
 if savedWeather == 0 then savedWeather = nil end -- ID 0 disimpan sebagai status default/non-override.
 local pull = false
 local kick = false
@@ -816,7 +981,7 @@ end
 local function removeVisualWeather()
     savedWeather = nil
     pcall(function()
-        pref:set("saved_weather", 0)
+        prefSetSafe("saved_weather", 0)
         pref:save()
     end)
     if growtopia and type(growtopia.setWeather) == "function" then
@@ -833,17 +998,20 @@ punchgems = false
 blinking = (checklist.blinkMode == true) or (blink_color == true)
 kouproject = true
 auto_me_mode = chatAutoMeEnabled
-gemsrepeat = false
+gemsrepeat = prefBool("gems_repeat_enabled", false)
 spam_tick = 0
-visual_gems_mode = false
+visual_gems_mode = prefBool("visual_gems_mode_enabled", false)
+
 autocrime = false
 previousCounterGems = getGems() or 0
 collectedCounterGems = 0
 lastGemGainTime = 0
 show_gems_collected = false
+local savedGameMode = initialGameMode
+local gameModeNames = {"number_only", "number", "reme", "leme", "lewa"}
 Config = {
-	gameMode = "number_only",
-	autoConvert = true,
+	gameMode = gameModeNames[savedGameMode + 1],
+	autoConvert = prefBool("auto_convert_enabled", true),
     autoConvertStep = 1,
     autoConvertX = 57,
     autoConvertY = 41,
@@ -879,6 +1047,26 @@ function wear(id)
     local ok = pcall(SendPacketRaw, false, pkt)
     return ok
 end
+ 
+-- Independent auto-wear logic. This is separate from the Auto Convert toggle.
+-- Wear World Lock while the backpack holds 100 or more WL.
+-- Uses the requested one-second os.time() gate to avoid repeated wear packets.
+local last_compress = 0
+if type(runThread) == "function" and type(Sleep) == "function" then
+    runThread(function()
+        while true do
+            if checkworld() then
+                local now = os.time()
+                if (tonumber(inv(242)) or 0) >= 100
+                    and (now - last_compress >= 1) then
+                    wear(242)
+                    last_compress = now
+                end
+            end
+            Sleep(100)
+        end
+    end)
+end
 function dialog(tkss)
 va = {}
 va.v1 = "OnDialogRequest"
@@ -887,6 +1075,17 @@ SendVariant(va)
 end
 function log(str)
 LogToConsole(systemlog .. str)
+end
+
+-- Balance output: one-line system log with total value converted to WL.
+function showBalanceSystemLog()
+    local wl = tonumber(inv(242)) or 0
+    local dl = tonumber(inv(1796)) or 0
+    local bgl = tonumber(inv(7188)) or 0
+    local totalWL = wl + (dl * 100) + (bgl * 10000)
+    LogToConsole("`1Your Balance `w: " .. tostring(totalWL)
+        .. ", " .. tostring(bgl) .. " `1BGL `w" .. tostring(dl)
+        .. " `1DL `w" .. tostring(wl) .. " `1WL")
 end
 function ontalk(str)
     local me = (type(GetLocal) == "function" and GetLocal()) or nil
@@ -900,12 +1099,51 @@ function ontalk(str)
         SendVariant(variant)
     end
 end
-function ontext(str)
-o = {}
-o.v1 = "OnTextOverlay"
-o.v2 = str
-SendVariant(o)
+local function formatToggleOnText(message)
+    message = tostring(message or "")
+
+    -- Match toggle status at the end while preserving optional saved suffix.
+    local prefix, state, suffix =
+        message:match("^(.-)(ON)(%s*%-%s*saved%s*)$")
+    if not prefix then
+        prefix, state = message:match("^(.-)(ON)%s*$")
+    end
+    if not prefix then
+        prefix, state = message:match("^(.-)(OFF)%s*$")
+    end
+
+    if prefix and state then
+        -- Strip existing color tokens from the label and normalize its separator.
+        local label = prefix:gsub("`[%w]", "")
+        label = label:gsub("%s*:%s*$", ""):gsub("%s+$", "")
+        return "`9" .. label .. "`w: "
+            .. (state == "ON" and "`2ON" or "`4OFF")
+            .. (suffix or "")
+    end
+    return message
 end
+function ontext(str)
+    local overlay = {
+        v1 = "OnTextOverlay",
+        v2 = formatToggleOnText(str)
+    }
+    if type(SendVariant) == "function" then
+        pcall(SendVariant, overlay)
+    end
+end
+local function toggleNotice(label, enabled)
+    local status = enabled and "ON" or "OFF"
+    local message = "`9" .. tostring(label or "Toggle") .. "`w: "
+        .. (enabled and "`2ON" or "`4OFF")
+    if type(log) == "function" then
+        log(message)
+    end
+    if type(ontext) == "function" then
+        ontext(message)
+    end
+    return status
+end
+
 function notify(str)
     if growtopia and type(growtopia.notify) == "function" then
         growtopia.notify(tostring(str or ""))
@@ -913,13 +1151,40 @@ function notify(str)
         log(tostring(str or ""))
     end
 end
+-- ==========================================
+-- KOU PROJECT | PARTICLE TILE
+-- ==========================================
+
 function greenbox(x, y)
     if not checkworld() then return false end
-    x, y = tonumber(x), tonumber(y)
-    if not x or not y or x < 0 or y < 0 then return false end
-    local netid = tonumber(string.format("%02d%02d", y, x))
-    if not netid then return false end
-    return pcall(SendPacketRaw, true, {type = 38, netid = netid})
+
+    x = tonumber(x)
+    y = tonumber(y)
+
+    if not x or not y or x < 0 or y < 0 then
+        return false
+    end
+
+    local px = (x * 32) + 16
+    local py = (y * 32) + 16
+
+    runThread(function()
+        for i = 1, 15 do
+            if not checkworld() then break end
+
+            SendPacketRaw(true, {
+                type = 17,
+                x = px,
+                y = py,
+                xspeed = 0,
+                yspeed = 88
+            })
+
+            Sleep(200)
+        end
+    end)
+
+    return true
 end
 function path(x, y, is_left)
     if not checkworld() then return false end
@@ -972,6 +1237,14 @@ function repeatgems()
         log("`4[Gems Repeat] Worker error: " .. tostring(err))
     end
 end
+
+-- Resume Repeat Gems automatically when the script starts with the saved toggle ON.
+-- Keep this after repeatgems() is defined so the worker can call it safely.
+if gemsrepeat == true then
+    runThread(function()
+        repeatgems()
+    end)
+end
 function setblink()
     local colors = {
         3370516479,
@@ -1012,33 +1285,241 @@ if checklist.blinkMode or blink_color then
     applyChecklistBlink()
 end
 function toggleAutoConvert()
-    Config.autoConvert = not Config.autoConvert
-    if Config.autoConvert then
-        Config.autoConvertStep = 1
-        log("`9Auto Convert : `2ON")
-        ontext("`9Auto Convert : `2ON")
-    else
-        log("`9Auto Convert : `4OFF")
-        ontext("`9Auto Convert : `4OFF")
-    end
+    Config.autoConvert = not (Config.autoConvert == true)
+    Config.autoConvertStep = 1
+    prefSetSafe("auto_convert_enabled", Config.autoConvert)
+    local status = Config.autoConvert and "`2ON" or "`4OFF"
+    log("`9AUTO CONVERT: " .. status)
+    ontext("`9AUTO CONVERT: " .. status)
 end
-function rdrop(id, amount)
-    SendPacket(2, "action|drop\n|itemID|" .. tostring(id))
-    SendPacket(2, "action|dialog_return\ndialog_name|drop_item\nitemID|" .. tostring(id) .. "|\ncount|" .. tostring(amount))
-    return true
-end
-function autodrop(id, amount)
-    local left = amount
-    while left > 200 do
-        auto_drop_count = auto_drop_count + 1
-        rdrop(id, 200)
-        left = left - 200
+-- Drop packets are sent immediately. Confirmation then waits briefly for the
+-- server's inventory update; this is not a pre-drop delay.
+local function waitInventoryDecrease(itemID, beforeAmount, expectedAmount)
+    -- No delay before drop packets. Wait only AFTER sending so the server has
+    -- time to publish the inventory update before deciding whether it worked.
+    local bestDecrease = 0
+    for attempt = 1, 100 do
+        if not checkworld() then return false, bestDecrease end
+        local current = tonumber(inv(itemID)) or 0
+        local decreased = math.max(0, beforeAmount - current)
+        if decreased > bestDecrease then bestDecrease = decreased end
+        if bestDecrease >= expectedAmount then
+            return true, bestDecrease
+        end
+        if type(Sleep) == "function" then
+            Sleep(50)
+        else
+            break
+        end
     end
-    if left > 0 then
-        auto_drop_count = auto_drop_count + 1
-        rdrop(id, left)
-    end
+    return false, bestDecrease
 end
+
+local function notifyDropSummary(parts)
+    if type(parts) ~= "table" or #parts == 0 then return end
+
+    local lockInfo = {
+        BGL = {name = "Blue Gem Locks", color = "`e"},
+        DL  = {name = "Diamond Locks", color = "`1"},
+        WL  = {name = "World Locks", color = "`9"}
+    }
+    local formatted = {}
+    for _, part in ipairs(parts) do
+        local amountText, codeName = tostring(part):match("^(%d+)%s+(%u+)$")
+        local info = codeName and lockInfo[codeName]
+        local amount = tonumber(amountText)
+        if info and amount and amount > 0 then
+            table.insert(formatted, info.color .. tostring(amount) .. " " .. info.name)
+        end
+    end
+    if #formatted == 0 then return end
+
+    local message = "`2Dropped -" .. table.concat(formatted, "  ")
+    ontext(message)
+    ontalk(message)
+    log(message)
+end
+
+-- Send every denomination's drop request immediately, without waiting between
+-- BGL/DL/WL. Inventory confirmation is checked only after all packets are sent.
+local function dropMultipleImmediate(entries)
+    if type(entries) ~= "table" or not checkworld() then return false, {} end
+
+    local before, expected = {}, {}
+    for _, entry in ipairs(entries) do
+        local id = tonumber(entry.id)
+        local amount = math.floor(tonumber(entry.amount) or 0)
+        if id and amount > 0 then
+            local current = tonumber(inv(id)) or 0
+            if current < amount then
+                ontext("`4CD aborted: insufficient inventory for item " .. tostring(id))
+                return false, {}
+            end
+            before[id] = current
+            expected[id] = amount
+        end
+    end
+
+    -- Match rdrop() packet format exactly. Send all denomination packet pairs
+    -- immediately, with no Sleep or inventory wait between denominations.
+    for _, entry in ipairs(entries) do
+        local id = tonumber(entry.id)
+        local amount = math.floor(tonumber(entry.amount) or 0)
+        if id and amount > 0 then
+            local left = amount
+            while left > 0 do
+                if not checkworld() then return false, {} end
+                local batch = math.min(left, 200)
+                local ok, err = pcall(function()
+                    SendPacket(2, "action|drop\n|itemID|" .. tostring(id))
+                    SendPacket(2, "action|dialog_return\ndialog_name|drop_item\nitemID|" ..
+                        tostring(id) .. "|\ncount|" .. tostring(batch))
+                end)
+                if not ok then
+                    log("`4[CD] Packet error for item " .. tostring(id) .. ": " .. tostring(err))
+                    ontext("`4CD packet error. Check system log.")
+                    return false, {}
+                end
+                left = left - batch
+            end
+        end
+    end
+
+    -- Check all inventory deltas after the complete packet burst.
+    local confirmed = {}
+    for id in pairs(expected) do confirmed[id] = 0 end
+
+    for attempt = 1, 100 do
+        if not checkworld() then return false, confirmed end
+        local allConfirmed = true
+        for id, amount in pairs(expected) do
+            local current = tonumber(inv(id)) or 0
+            confirmed[id] = math.max(confirmed[id], math.max(0, before[id] - current))
+            if confirmed[id] < amount then allConfirmed = false end
+        end
+        if allConfirmed then return true, confirmed end
+        if type(Sleep) == "function" then Sleep(50) else break end
+    end
+
+    local allConfirmed = true
+    for id, amount in pairs(expected) do
+        if (confirmed[id] or 0) < amount then allConfirmed = false end
+    end
+    return allConfirmed, confirmed
+end
+
+function rdrop(id, amount, hideDialog, suppressDropNotification, requireConfirmation, packetDelay)
+    id = tonumber(id)
+    amount = math.floor(tonumber(amount) or 0)
+    if not id or id <= 0 or amount <= 0 or not checkworld() then return false, 0 end
+
+    local beforeAmount = tonumber(inv(id)) or 0
+    -- Atomic preflight: never send a partial drop when the requested amount
+    -- is greater than the current inventory.
+    if beforeAmount < amount then return false, 0 end
+
+    local ok = pcall(function()
+        SendPacket(2, "action|drop\n|itemID|" .. tostring(id))
+        local gap = math.max(0, tonumber(packetDelay) or 0)
+        if gap > 0 then
+            if type(Sleep) ~= "function" then error("Sleep unavailable for packet spacing") end
+            Sleep(gap)
+        end
+        if not checkworld() then error("world changed during drop") end
+        SendPacket(2, "action|dialog_return\ndialog_name|drop_item\nitemID|" .. tostring(id) .. "|\ncount|" .. tostring(amount))
+    end)
+    if not ok then return false, 0 end
+
+    -- Drop packets are already sent. Start a background inventory watcher:
+    -- it does not delay packet sending or the command, and only announces a
+    -- DL drop after Backpack inventory actually decreases.
+    if id == 1796 and not suppressDropNotification then
+        local expectedBefore = beforeAmount
+        local expectedDrop = amount
+        runThread(function()
+            local confirmedDecrease = 0
+            for attempt = 1, 80 do
+                if not checkworld() then break end
+                local currentAmount = tonumber(inv(1796)) or 0
+                confirmedDecrease = math.max(confirmedDecrease, expectedBefore - currentAmount)
+                if confirmedDecrease >= expectedDrop then break end
+                if type(Sleep) == "function" then Sleep(50) else break end
+            end
+            if confirmedDecrease > 0 then
+                local message = "`2Dropped `1-" .. tostring(confirmedDecrease) .. " Diamond Locks"
+                ontext(message)
+                ontalk(message)
+                log(message)
+            else
+                log("`4[ DL DROP UNCONFIRMED ] Backpack count did not decrease.")
+            end
+        end)
+    end
+
+    -- /cd can request synchronous confirmation so it will not continue to
+    -- the next denomination until Backpack inventory actually decreases.
+    if requireConfirmation then
+        local confirmed, decreased = waitInventoryDecrease(id, beforeAmount, amount)
+        return confirmed, decreased
+    end
+
+    -- Other commands retain the immediate packet-send behavior.
+    return true, amount
+end
+
+function autodrop(id, amount, hideDialog, suppressDropNotification, requireConfirmation, packetDelay)
+    id = tonumber(id)
+    local left = math.floor(tonumber(amount) or 0)
+    if not id or id <= 0 or left <= 0 or not checkworld() then return false, 0 end
+
+    -- Validate the full request before sending the first packet. This avoids
+    -- dropping a partial amount (e.g. /dd 20 with only 10 DL).
+    local initialAvailable = tonumber(inv(id)) or 0
+    if initialAvailable < left then return false, 0 end
+
+    local totalDropped = 0
+    while left > 0 do
+        if not checkworld() then return false, totalDropped end
+        local available = tonumber(inv(id)) or 0
+        if available < left then return false, totalDropped end
+        local batch = math.min(left, available, 200)
+        auto_drop_count = (tonumber(auto_drop_count) or 0) + 1
+        local ok, dropped = rdrop(id, batch, hideDialog, suppressDropNotification, requireConfirmation, packetDelay)
+        if not ok or dropped < batch then
+            return false, totalDropped + (tonumber(dropped) or 0)
+        end
+        totalDropped = totalDropped + batch
+        left = left - batch
+    end
+    return true, totalDropped
+end
+
+-- Generic drop helper. Never display success unless inventory confirms it.
+function safeDropItem(id, amount, hideDialog)
+    id = tonumber(id)
+    amount = math.floor(tonumber(amount) or 0)
+    if not id or id <= 0 or amount <= 0 then
+        ontext("`4[ DROP ERROR ] Invalid amount specified.")
+        return false, 0
+    end
+    if not checkworld() then
+        ontext("`4[ DROP ERROR ] You must be inside a world.")
+        return false, 0
+    end
+
+    local available = tonumber(inv(id)) or 0
+    if available < amount then
+        ontext("`4[ DROP ABORTED ] Insufficient inventory: " .. tostring(available) .. " / " .. tostring(amount) .. " item.")
+        log("`4[ DROP ABORTED ] Pre-check stopped the packet: item " .. tostring(id) .. ", available " .. tostring(available) .. ", requested " .. tostring(amount))
+        return false, 0
+    end
+    local ok, dropped = autodrop(id, amount, hideDialog)
+    if ok and dropped == amount then return true, dropped end
+    log("`4[ DROP ] Confirmation pending: item " .. tostring(id) .. ", requested " .. tostring(amount) .. ", inventory decrease detected " .. tostring(dropped or 0))
+    ontext("`4[ DROP PENDING ] Server confirmation: " .. tostring(dropped or 0) .. "/" .. tostring(amount) .. ").")
+    return false, tonumber(dropped) or 0
+end
+
 function pos(px,py)
 local hasil
 if not px and not py then
@@ -1200,212 +1681,341 @@ function checkgems()
     end
     local p1 = data[2]
     local p2 = data[1]
+    local function gemScoreLine(color1, color2)
+        return color1 .. tostring(p1) .. " `w: [ Player1 ] `bVs `w[ Player2 ] `w: " ..
+            color2 .. tostring(p2)
+    end
     if p1 > 21 and p2 > 21 then
         if p1 < p2 then
       SendPacket(2,
                 "action|input\n|text|" ..
-                "`0[ Player1 ] : `2" .. p1 ..
-                " `bVs `0[ Player2 ] : `4" .. p2
+                gemScoreLine("`2", "`4")
             )
-            ontalk("`9Pos LEFT `2WIN! `wLowest > 21")
-            log("`9Pos LEFT `2WIN! `wLowest > 21")
+            ontalk("`9Player1 `2WIN! `9Lowest > `221")
+            log("`9Player1 `2WIN! `9Lowest > `221")
             cg1 = p1
         elseif p2 < p1 then
             SendPacket(2,
                 "action|input\n|text|" ..
-                "`0[ Player1 ] : `4" .. p1 ..
-                " `bVs `0[ Player2 ] : `2" .. p2
+                gemScoreLine("`4", "`2")
             )
-            ontalk("`9Pos RIGHT `2WIN! `wLowest > 21")
-            log("`9Pos RIGHT `2WIN! `wLowest > 21")
+            ontalk("`9Player2 `2WIN! `9Lowest > `221")
+            log("`9Player2 `2WIN! `9Lowest > `221")
             cg2 = p2
         else
             SendPacket(2,
                 "action|input\n|text|" ..
-                "`0[ Player1 ] : `w" .. p1 ..
-                " [ `bTIE `0] `0[ Player2 ] : `w" .. p2
+                gemScoreLine("`w", "`w")
             )
-            ontalk("`9Nothing Winner `4TIE!")
-            log("`9Nothing Winner `4TIE!")
+            ontalk("`9Nothing Winner `wTIE!")
+            log("`9Nothing Winner `wTIE!")
         end
     elseif p1 > 21 then
         SendPacket(2,
             "action|input\n|text|" ..
-            "`0[ Player1 ] : `4" .. p1 ..
-            " `bVs `0[ Player2 ] : `2" .. p2
+            gemScoreLine("`4", "`2")
         )
-        ontalk("`9Pos Left `4LOSE! `wPlayer1 > 21")
-        log("`9Pos Left `4LOSE! `wPlayer1 > 21")
+        ontalk("`9Player2 `2WIN! `9Player1 > `421")
+        log("`9Player2 `2WIN! `9Player1 > `421")
         cg2 = p2
     elseif p2 > 21 then
         SendPacket(2,
             "action|input\n|text|" ..
-            "`0[ Player1 ] : `2" .. p1 ..
-            " `bVs `0[ Player2 ] : `4" .. p2
+            gemScoreLine("`2", "`4")
         )
-        ontalk("`9Pos Right `4LOSE! `wPlayer2 > 21")
-        log("`9Pos Right `4LOSE! `wPlayer2 > 21")
+        ontalk("`9Player1 `2WIN! `9Player2 > `421")
+        log("`9Player1 `2WIN! `9Player2 > `421")
         cg1 = p1
     elseif p1 > p2 then
         SendPacket(2,
             "action|input\n|text|" ..
-            "`0[ Player1 ] : `2" .. p1 ..
-            " `bVs `0[ Player2 ] : `4" .. p2
+            gemScoreLine("`2", "`4")
         )
-        ontalk("`9Pos LEFT `2WIN!")
-        log("`9Pos LEFT `2WIN!")
+        ontalk("`9Player1 `2WIN! `9P1 > P2")
+        log("`9Player1 `2WIN! `9P1 > P2")
         cg1 = p1
     elseif p2 > p1 then
         SendPacket(2,
             "action|input\n|text|" ..
-            "`0[ Player1 ] : `4" .. p1 ..
-            " `bVs `0[ Player2 ] : `2" .. p2
+            gemScoreLine("`4", "`2")
         )
-        ontalk("`9Pos RIGHT `2WIN!")
-        log("`9Pos RIGHT `2WIN!")
+        ontalk("`9Player2 `2WIN! `9P2 > P1")
+        log("`9Player2 `2WIN! `9P2 > P1")
         cg2 = p2
     else
         SendPacket(2,
             "action|input\n|text|" ..
-            "`0[ Player1 ] : `w" .. p1 ..
-            " [ `bTIE `0] `0[ Player2 ] : `w" .. p2
+            gemScoreLine("`w", "`w")
         )
-        ontalk("`9Nothing Winner `4TIE!")
-        log("`9Nothing Winner `4TIE!")
+        ontalk("`9Nothing Winner `wTIE!")
+        log("`9Nothing Winner `wTIE!")
     end
+    -- Match the same winner/loser colors used by the packet chat above.
+    local p1Color, p2Color = "`w", "`w"
+    if p1 > 21 and p2 > 21 then
+        if p1 < p2 then
+            p1Color, p2Color = "`2", "`4"
+        elseif p2 < p1 then
+            p1Color, p2Color = "`4", "`2"
+        end
+    elseif p1 > 21 then
+        p1Color, p2Color = "`4", "`2"
+    elseif p2 > 21 then
+        p1Color, p2Color = "`2", "`4"
+    elseif p1 > p2 then
+        p1Color, p2Color = "`2", "`4"
+    elseif p2 > p1 then
+        p1Color, p2Color = "`4", "`2"
+    end
+
+    ontext(gemScoreLine(p1Color, p2Color))
     return false
 end
-function execute_payout(mode)
-    if not Aount or Aount == 0 then
-        ontext("`4Warning: Bet value is 0.")
-        return
+local function waitInventoryValue(itemID, minimum, attempts, interval)
+    attempts = tonumber(attempts) or 20
+    interval = tonumber(interval) or 50
+    for _ = 1, attempts do
+        if not checkworld() then return false end
+        if (tonumber(inv(itemID)) or 0) >= minimum then return true end
     end
-    local jl = math.floor(taxset / 100 * Aount * 2)
-    local jumlah = math.floor(Aount * 2 - jl)
-    local earnedwls = Aount * 2 - jumlah
-    SendVariant({
-        v1 = "OnTalkBubble",
-        v2 = GetLocal().netID,
-        v3 = "`0You Got : `9+" .. earnedwls .. " `9WL.",
-        v5 = 1
-    })
-    if mode == 1 then
-        if player1x ~= nil and player1y ~= nil then
-            local face_left = false
-            if player2x ~= nil and player1x < player2x then
-                face_left = true
-            end
-            greenbox(player1x, player1y)
-            path(player1x, player1y, face_left)
-        end
-    elseif mode == 2 then
-        if player2x ~= nil and player2y ~= nil then
-            local face_left = false
-            if player1x ~= nil and player2x < player1x then
-                face_left = true
-            end
-            greenbox(player2x, player2y)
-            path(player2x, player2y, face_left)
-        end
-    elseif mode == 3 then
-        if player3x ~= nil and player3y ~= nil then
-            local face_left = false
-            if player4x ~= nil and player3x < player4x then
-                face_left = true
-            end
-            greenbox(player3x, player3y)
-            path(player3x, player3y, face_left)
-        end
-    elseif mode == 4 then
-        if player4x ~= nil and player4y ~= nil then
-            local face_left = false
-            if player3x ~= nil and player4x < player3x then
-                face_left = true
-            end
-            greenbox(player4x, player4y)
-            path(player4x, player4y, face_left)
-        end
-    elseif mode == 5 then
-        local local_player = GetLocal()
-        if local_player then
-            greenbox(
-                math.floor(local_player.posX / 32),
-                math.floor(local_player.posY / 32)
-            )
-        end
-    end
-    local drop_bgl = math.floor(jumlah / 10000)
-    local rem = jumlah % 10000
-    local bgl_inventory = inv(7188)
-    if bgl_inventory < drop_bgl then
-        rem = rem + ((drop_bgl - bgl_inventory) * 10000)
-        drop_bgl = bgl_inventory
-    end
-    local drop_dl = math.floor(rem / 100)
-    local drop_wl = rem % 100
-    if inv(242) < drop_wl then
-        if inv(1796) > drop_dl then
-            wear(1796)
-        elseif inv(7188) > drop_bgl then
-            wear(7188)
-            wear(1796)
-        end
-    end
-    if inv(1796) < drop_dl and inv(7188) > drop_bgl then
-        wear(7188)
-    end
-    if drop_bgl > 0 then
-        autodrop(7188, drop_bgl)
-    end
-    if drop_dl > 0 then
-        autodrop(1796, drop_dl)
-    end
-    if drop_wl > 0 then
-        autodrop(242, drop_wl)
-    end
-    Aount = 0
+    return (tonumber(inv(itemID)) or 0) >= minimum
 end
-function execute_arroz(mode, count)
-    count = tonumber(count) or 0
-    if count <= 0 then
-        ontext("`4Warning: Count is 0.")
-        return
+
+local function waitInventoryDecreaseForPayout(itemID, beforeAmount, expected)
+    if expected <= 0 then return true, 0 end
+    for _ = 1, 60 do
+        if not checkworld() then return false, 0 end
+        local decreased = math.max(0, beforeAmount - (tonumber(inv(itemID)) or 0))
+        if decreased >= expected then return true, decreased end
     end
-    local targetX, targetY
-    local face_left = false
+    local decreased = math.max(0, beforeAmount - (tonumber(inv(itemID)) or 0))
+    return decreased >= expected, decreased
+end
+
+function greenbox(x, y)
+    SendPacketRaw(true, {
+        type = 38,
+        netid = tonumber(string.format("%02d%02d", y, x))
+    })
+end
+
+function execute_payout(mode)
+    if not checkworld() then
+        ontext("`4[ PAYOUT ABORTED ] You are not inside a world.")
+        return false
+    end
+
+    local bet = tonumber(Aount) or 0
+    if bet <= 0 then
+        ontext("`4[ PAYOUT ABORTED ] Bet value is zero.")
+        return false
+    end
+
+    local targetX, targetY, compareX
     if mode == 1 then
-        targetX, targetY = player1x, player1y
-        if player1x < player2x then
-            face_left = true
-        end
+        targetX, targetY, compareX = player1x, player1y, player2x
     elseif mode == 2 then
-        targetX, targetY = player2x, player2y
-        if player2x < player1x then
-            face_left = true
-        end
+        targetX, targetY, compareX = player2x, player2y, player1x
     elseif mode == 3 then
-        targetX, targetY = player3x, player3y
-        if player3x < player4x then
-            face_left = true
-        end
+        targetX, targetY, compareX = player3x, player3y, player4x
     elseif mode == 4 then
-        targetX, targetY = player4x, player4y
-        if player4x < player3x then
-            face_left = true
+        targetX, targetY, compareX = player4x, player4y, player3x
+    elseif mode == 5 then
+        local me = type(GetLocal) == "function" and GetLocal() or nil
+        if me then
+            targetX = math.floor((tonumber(me.posX) or 0) / 32)
+            targetY = math.floor((tonumber(me.posY) or 0) / 32)
         end
     else
+        ontext("`4[ PAYOUT ABORTED ] Invalid payout target.")
+        return false
+    end
+
+    if mode ~= 5 then
+        targetX, targetY = tonumber(targetX), tonumber(targetY)
+        if not targetX or not targetY then
+            ontext("`4[ PAYOUT ABORTED ] Target position is not configured.")
+            return false
+        end
+    end
+
+    local taxPercent = math.max(0, math.min(100, tonumber(taxset) or 0))
+    local totalValue = math.floor(bet * 2)
+    local taxValue = math.floor((taxPercent / 100) * totalValue)
+    local payoutValue = totalValue - taxValue
+
+    -- Move first, then allow the position update to settle before any currency
+    -- packets are sent. The drop packets themselves are not delayed individually.
+    if targetX and targetY then
+        local faceLeft = compareX ~= nil and targetX < tonumber(compareX)
+        greenbox(targetX, targetY)
+        if not path(targetX, targetY, faceLeft) then
+            ontext("`4[ PAYOUT ABORTED ] Could not set the payout position.")
+            return false
+        end
+        if not checkworld() then return false end
+    end
+
+    local needBGL = math.floor(payoutValue / 10000)
+    local remainder = payoutValue % 10000
+    local needDL = math.floor(remainder / 100)
+    local needWL = remainder % 100
+
+    -- Convert denominations only when required, then wait for the inventory
+    -- update before proceeding. This prevents stale counts and packet bursts.
+    local haveBGL = tonumber(inv(7188)) or 0
+    local haveDL = tonumber(inv(1796)) or 0
+    local haveWL = tonumber(inv(242)) or 0
+
+    if haveBGL < needBGL then
+        ontext("`4[ PAYOUT ABORTED ] Not enough BGL in inventory.")
+        return false
+    end
+
+    if haveDL < needDL then
+        local convertCount = needDL - haveDL
+        if haveBGL <= needBGL or not wear(7188) then
+            ontext("`4[ PAYOUT ABORTED ] Unable to convert BGL into DL.")
+            return false
+        end
+        if not waitInventoryValue(1796, needDL, 30, 50) then
+            ontext("`4[ PAYOUT ABORTED ] DL conversion was not confirmed.")
+            return false
+        end
+    end
+
+    haveDL = tonumber(inv(1796)) or 0
+    if haveDL < needDL then
+        ontext("`4[ PAYOUT ABORTED ] Not enough DL after conversion.")
+        return false
+    end
+
+    if haveWL < needWL then
+        local convertCount = needWL - haveWL
+        if (tonumber(inv(1796)) or 0) <= needDL or not wear(1796) then
+            ontext("`4[ PAYOUT ABORTED ] Unable to convert DL into WL.")
+            return false
+        end
+        if not waitInventoryValue(242, needWL, 30, 50) then
+            ontext("`4[ PAYOUT ABORTED ] WL conversion was not confirmed.")
+            return false
+        end
+    end
+
+    -- Final all-denomination preflight: never start a partial payout.
+    haveBGL = tonumber(inv(7188)) or 0
+    haveDL = tonumber(inv(1796)) or 0
+    haveWL = tonumber(inv(242)) or 0
+    if haveBGL < needBGL or haveDL < needDL or haveWL < needWL then
+        ontext("`4[ PAYOUT ABORTED ] Inventory changed before payout. Nothing dropped.")
+        return false
+    end
+
+    local okB, okD, okW = true, true, true
+    local gotB, gotD, gotW = 0, 0, 0
+
+    if needBGL > 0 then
+        local before = tonumber(inv(7188)) or 0
+        local sent = pcall(SendPacket, 2, "action|drop\n|itemID|7188")
+        if sent then
+            sent = pcall(SendPacket, 2, "action|dialog_return\ndialog_name|drop_item\nitemID|7188|\ncount|" .. tostring(needBGL))
+        end
+        if sent then okB, gotB = waitInventoryDecreaseForPayout(7188, before, needBGL)
+        else okB = false end
+    end
+
+    if okB and needDL > 0 then
+        local before = tonumber(inv(1796)) or 0
+        local sent = pcall(SendPacket, 2, "action|drop\n|itemID|1796")
+        if sent then
+            sent = pcall(SendPacket, 2, "action|dialog_return\ndialog_name|drop_item\nitemID|1796|\ncount|" .. tostring(needDL))
+        end
+        if sent then okD, gotD = waitInventoryDecreaseForPayout(1796, before, needDL)
+        else okD = false end
+    end
+
+    if okB and okD and needWL > 0 then
+        local before = tonumber(inv(242)) or 0
+        local sent = pcall(SendPacket, 2, "action|drop\n|itemID|242")
+        if sent then
+            sent = pcall(SendPacket, 2, "action|dialog_return\ndialog_name|drop_item\nitemID|242|\ncount|" .. tostring(needWL))
+        end
+        if sent then okW, gotW = waitInventoryDecreaseForPayout(242, before, needWL)
+        else okW = false end
+    end
+
+    local success = okB and okD and okW
+        and gotB == needBGL and gotD == needDL and gotW == needWL
+
+    if success then
+        local result = "`2[ PAYOUT COMPLETE ] `9" .. needBGL .. " BGL  `9" .. needDL .. " DL  `9" .. needWL .. " WL"
+        ontext(result)
+        ontalk(result)
+        log(result)
+        Aount = 0
+        return true
+    end
+
+    ontext("`4[ PAYOUT FAILED ] Inventory confirmation incomplete. Check your balance.")
+    log("`4[ PAYOUT FAILED ] BGL " .. tostring(gotB) .. "/" .. tostring(needBGL)
+        .. ", DL " .. tostring(gotD) .. "/" .. tostring(needDL)
+        .. ", WL " .. tostring(gotW) .. "/" .. tostring(needWL))
+    return false
+end
+
+function execute_arroz(mode, count)
+    count = math.floor(tonumber(count) or 0)
+    if count <= 0 then
+        ontext("`4Warning: Count is 0.")
+        return false
+    end
+    if not checkworld() then
+        ontext("`4[ ARROZ DROP ABORTED ] You are not inside a world.")
+        return false
+    end
+
+    local targetX, targetY, compareX
+    if mode == 1 then
+        targetX, targetY, compareX = player1x, player1y, player2x
+    elseif mode == 2 then
+        targetX, targetY, compareX = player2x, player2y, player1x
+    elseif mode == 3 then
+        targetX, targetY, compareX = player3x, player3y, player4x
+    elseif mode == 4 then
+        targetX, targetY, compareX = player4x, player4y, player3x
+    else
         ontext("`4Warning: Invalid mode.")
-        return
+        return false
     end
-    if targetX == nil or targetY == nil then
+
+    targetX, targetY = tonumber(targetX), tonumber(targetY)
+    compareX = tonumber(compareX)
+    if not targetX or not targetY then
         ontext("`4Warning: Player position is not set.")
-        return
+        return false
     end
+
+    -- Compare hanya jika posisi pembanding tersedia; hindari compare nil.
+    local face_left = (compareX ~= nil and targetX < compareX) or false
+    local available = tonumber(inv(4604)) or 0
+    if available <= 0 then
+        ontext("`4[ ARROZ DROP FAILED ] Arroz is not in your inventory.")
+        return false
+    end
+    count = math.min(count, available)
+
     greenbox(targetX, targetY)
     path(targetX, targetY, face_left)
-    autodrop(4604, count)
-    ontext("`2Dropped `9" .. count .. " `0Arroz")
-    log("`2Dropped `9" .. count .. " `0Arroz")
+    if not checkworld() then return false end
+
+    local ok = autodrop(4604, count, true)
+    if ok then
+        ontext("`2[ DROP COMPLETE ] `9" .. count .. " `0Arroz")
+        log("`2[ DROP COMPLETE ] `9" .. count .. " `0Arroz")
+    else
+        ontext("`4Drop [ ARROZ DROP FAILED ] Operation failed or was interrupted.")
+    end
+    return ok
 end
 function btk()
 setupbtk =  [[
@@ -1459,13 +2069,13 @@ function take()
         end
     end
     if #active_players < 2 then
-        ontext("`4At least 2 player positions must be configured!")
+        ontext("`4[ SETUP REQUIRED ] Configure at least two player positions first.")
         return true
     end
 
     local objects = GetObjectListSafe()
     if type(objects) ~= "table" or next(objects) == nil then
-        ontext("`4No objects found. Nothing to collect.")
+        ontext("`4[ SCAN COMPLETE ] No collectible objects found.")
         return true
     end
 
@@ -1509,14 +2119,14 @@ function take()
         if totals[playerIndex] > 0 then anyLocks = true; break end
     end
     if not anyLocks then
-        ontext("`4No locks found on configured positions!")
+        ontext("`4[ SCAN COMPLETE ] No locks found at the configured positions.")
         return true
     end
 
     local referenceTotal = totals[active_players[1]]
     for _, playerIndex in ipairs(active_players) do
         if totals[playerIndex] ~= referenceTotal then
-            ontext("`4Bet Mismatched!\n" ..
+            ontext("`4[ BET MISMATCH ] Bet values do not match.\n" ..
                 "`w[ Player1 ] : `9" .. total_pos1 ..
                 "\n`w[ Player2 ] : `9" .. total_pos2 ..
                 "\n`w[ Player3 ] : `9" .. total_pos3 ..
@@ -1574,8 +2184,14 @@ function take()
     return true
 end
     function droptax()
-            if saved_tax <= 0 then ontext("`4No tax saved."); return true end
+            if saved_tax <= 0 then ontext("`4[ TAX ERROR ] No saved tax amount was found."); return true end
         local target = saved_tax
+        local totalWLValue = (inv(7188) * 10000) + (inv(1796) * 100) + inv(242)
+        if totalWLValue < target then
+            ontext("`4[ CD ABORTED ] Insufficient balance. Required " .. tostring(target) .. " WL, available " .. tostring(totalWLValue) .. " WL.")
+            log("`4[CD] Dibatalkan sebelum drop: requested " .. tostring(target) .. " WL, available " .. tostring(totalWLValue) .. " WL.")
+            return
+        end
         local b_drop = math.floor(target / 10000)
         local rem = target % 10000
         if inv(7188) < b_drop then rem = rem + ((b_drop - inv(7188)) * 10000); b_drop = inv(7188) end
@@ -1583,13 +2199,21 @@ end
         local w_drop = rem % 100
         if inv(242) < w_drop then if inv(1796) > d_drop then wear(1796) elseif inv(7188) > b_drop then wear(7188); wear(1796) end end
         if inv(1796) < d_drop and inv(7188) > b_drop then wear(7188) end
-        if b_drop > 0 then autodrop(7188, b_drop) end
-        if d_drop > 0 then autodrop(1796, d_drop) end
-        if w_drop > 0 then autodrop(242, w_drop) end
-        ontext("`0[ Dropped Tax ] : " .. b_drop .. " `eBGL  `0" .. d_drop .. " `1DL  `0" .. w_drop .. " `9WL")
-        log("`0[ Dropped Tax ] : " .. b_drop .. " `eBGL  `0" .. d_drop .. " `1DL  `0" .. w_drop .. " `9WL")
-        saved_tax = 0
-        return true
+        local okB, gotB = true, 0
+        local okD, gotD = true, 0
+        local okW, gotW = true, 0
+        if b_drop > 0 then okB, gotB = autodrop(7188, b_drop, true, true) end
+        if okB and d_drop > 0 then okD, gotD = autodrop(1796, d_drop, true, true) end
+        if okB and okD and w_drop > 0 then okW, gotW = autodrop(242, w_drop, true) end
+        if okB and okD and okW and gotB == b_drop and gotD == d_drop and gotW == w_drop then
+            local result = "`0[ [ DROP COMPLETE ] Tax ] : " .. b_drop .. " `eBGL  `0" .. d_drop .. " `1DL  `0" .. w_drop .. " `9WL"
+            ontext(result); log(result); ontalk(result)
+            saved_tax = 0
+            return true
+        end
+        ontext("`4[ TAX DROP FAILED ] Server confirmation missing. Success log suppressed.")
+        log("`4[Tax] Drop tidak lengkap/terkonfirmasi.")
+        return false
     end
 kou_floating_objects = {}
 kou_floating_search = ""
@@ -1750,17 +2374,23 @@ local function triggerParticleAt(tx, ty, delay)
     pendingParticleTiles[key] = true
     runThread(function()
         local ok, err = pcall(function()
-            Sleep(delay or 100)
-            if not checkworld() then return end
-            local total = getTotalGemsAtTile(tx, ty)
+            -- Packet 14 can arrive before the floating-gem object is added to
+            -- GetObjectList. Retry briefly instead of dropping the visual event.
+            local total = 0
+            for attempt = 1, 15 do
+                Sleep(attempt == 1 and (delay or 100) or 100)
+                if not checkworld() then return end
+                total = getTotalGemsAtTile(tx, ty)
+                if total > 0 then break end
+            end
+
             if total > 0 and checkworld() then
-                spawnGemsParticle(tx, ty, total)
-                Sleep(800)
-                if not checkworld() then return end
-                spawnGemsParticle(tx, ty, total)
-                Sleep(800)
-                if not checkworld() then return end
-                spawnGemsParticle(tx, ty, total)
+                -- Preserve the original three-particle display sequence.
+                for particleIndex = 1, 3 do
+                    if not checkworld() then return end
+                    spawnGemsParticle(tx, ty, total)
+                    if particleIndex < 3 then Sleep(800) end
+                end
             end
         end)
         pendingParticleTiles[key] = nil
@@ -1830,14 +2460,12 @@ end
         return formatted
     end
     local function sendGemCounterChat(message)
-        if not checkworld() then return end
-        local meGetter = GetLocal or getLocal
-        if type(meGetter) ~= "function" then return end
-        local ok, me = pcall(meGetter)
-        if not ok or type(me) ~= "table" then return end
-        if type(SendPacket) == "function" then
-            pcall(SendPacket, 2, "action|input\n|text|" .. tostring(message or ""))
+        if not checkworld() or type(SendPacket) ~= "function" then
+            return false
         end
+        local ok = pcall(SendPacket, 2,
+            "action|input\n|text|" .. tostring(message or ""))
+        return ok
     end
 runThread(function()
     local idleMilliseconds = 0
@@ -1853,24 +2481,31 @@ runThread(function()
                 else
                     idleMilliseconds = idleMilliseconds + pollMilliseconds
                 end
-                if idleMilliseconds >= 500 then
-                    sendGemCounterChat(
+                if idleMilliseconds >= 700 then
+                    local sent = sendGemCounterChat(
                         "`wCollected `#+" ..
                         formatGemNumber(currentAmount) ..
                         " `wGems."
                     )
-                    collectedCounterGems = 0
-                    lastObservedAmount = 0
-                    idleMilliseconds = 0
+                    if sent then
+                        collectedCounterGems = math.max(
+                            0, (tonumber(collectedCounterGems) or 0) - currentAmount
+                        )
+                        lastObservedAmount = 0
+                        idleMilliseconds = 0
+                    else
+                        idleMilliseconds = 600
+                    end
                 end
             else
                 idleMilliseconds = 0
                 lastObservedAmount = 0
             end
         else
-            collectedCounterGems = 0
+            -- Preserve pending count during disconnect/loading; it can be sent
+            -- once the player is back in a valid world.
             idleMilliseconds = 0
-            lastObservedAmount = 0
+            lastObservedAmount = tonumber(collectedCounterGems) or 0
         end
         Sleep(pollMilliseconds)
     end
@@ -1928,8 +2563,53 @@ local function getLocalPingSafe()
     end
     return nil
 end
+-- Hidden names are persisted in Growlauncher preferences so they survive
+-- leaving/re-entering worlds and restarting the script.
+local abcdHiddenNames = {}
+local abcdHideAllNames = false
+-- abcdNoCollect is initialized from preferences before the JSON UI is built.
+punchCollectBusy = false
+punchCollectArmed = false
+punchCollectArmPackets = 0
+punchCollectArmedX = nil
+punchCollectArmedY = nil
+do
+    local okAll, savedAll = pcall(function() return prefGetSafe("abcd_hide_all_names", false) end)
+    if okAll then abcdHideAllNames = savedAll == true or savedAll == "1" end
+    local ok, saved = pcall(function() return prefGetSafe("abcd_hidden_names", "") end)
+    if ok and type(saved) == "string" and saved ~= "" then
+        for line in saved:gmatch("[^\r\n]+") do
+            local clean = tostring(line):gsub("`.", ""):lower():match("^%s*(.-)%s*$")
+            if clean and clean ~= "" then abcdHiddenNames[clean] = line end
+        end
+    end
+end
+local function saveAbcdHiddenNames()
+    local names = {}
+    for _, originalName in pairs(abcdHiddenNames) do
+        if type(originalName) == "string" and originalName ~= "" then
+            names[#names + 1] = originalName:gsub("[\r\n]", " ")
+        end
+    end
+    table.sort(names, function(a, b) return a:lower() < b:lower() end)
+    local ok, err = pcall(function()
+        prefSetSafe("abcd_hidden_names", table.concat(names, "\n"))
+        prefSetSafe("abcd_hide_all_names", abcdHideAllNames)
+        pref:save()
+    end)
+    if not ok then
+        if type(log) == "function" then log("`4[Hide Name] Save error: " .. tostring(err)) end
+        return false
+    end
+    return true
+end
+local refreshHiddenNameTags
 local function buildPlayerDisplayName(baseName, number, color, netid)
     local name = getCleanName(baseName)
+    local hiddenKey = name:gsub("`.", ""):lower():match("^%s*(.-)%s*$") or name:lower()
+    if abcdHideAllNames or abcdHiddenNames[hiddenKey] then
+        name = "[`#HIDDEN`w]"
+    end
     name = name:match("^%s*(.-)%s*$") or name
     if number ~= nil then
         name = name .. " `#[ " .. tostring(color or "`b") .. tostring(number) .. "`# ]"
@@ -1942,8 +2622,15 @@ local function normalizeSpinName(rawName)
     return name:lower():match("^%s*(.-)%s*$") or name:lower()
 end
 local spinNameOriginals = {}
+-- Keep authoritative names by netID; player-list names may already contain [HIDDEN].
+local abcdOriginalNamesByNetId = {}
 local spinNumbersByName = {}
 local lastSpinDisplayByNetId = {}
+local function invalidateNameDisplayCache()
+    for netid in pairs(lastSpinDisplayByNetId or {}) do
+        lastSpinDisplayByNetId[netid] = nil
+    end
+end
 local spinRestoreThreadRunning = false
 local function sendSpinNameOnce(displayName, netid)
     netid = tonumber(netid)
@@ -1987,6 +2674,77 @@ local function getPlayerName(netid)
     end
     return nil
 end
+local function cacheOriginalPlayerNames()
+    if not checkworld() then return end
+    local players = GetPlayerListSafe()
+    if type(players) == "table" then
+        for _, player in pairs(players) do
+            if type(player) == "table" then
+                local netid = tonumber(player.netid or player.netID)
+                local rawName = player.name
+                if netid and type(rawName) == "string" and rawName ~= "" then
+                    local clean = getCleanName(rawName)
+                    if clean ~= "[ HIDDEN ]" and clean ~= "[#HIDDENw]" and clean ~= "[`#HIDDEN`w]" then
+                        abcdOriginalNamesByNetId[netid] = clean
+                    end
+                end
+            end
+        end
+    end
+    -- The local player may not be included in GetPlayerList on some builds.
+    local getter = GetLocal or getLocal
+    if type(getter) == "function" then
+        local ok, me = pcall(getter)
+        if ok and type(me) == "table" then
+            local netid = tonumber(me.netid or me.netID or me.netId)
+            local rawName = me.name
+            if netid and type(rawName) == "string" and rawName ~= "" then
+                local clean = getCleanName(rawName)
+                if clean ~= "[ HIDDEN ]" and clean ~= "[#HIDDENw]" and clean ~= "[`#HIDDEN`w]" then
+                    abcdOriginalNamesByNetId[netid] = clean
+                end
+            end
+        end
+    end
+end
+refreshHiddenNameTags = function()
+    if not checkworld() then return end
+    cacheOriginalPlayerNames()
+    local function restoreOne(netid, rawName)
+        netid = tonumber(netid)
+        if not netid then return end
+        local baseName = abcdOriginalNamesByNetId[netid]
+        if (not baseName or baseName == "") and type(rawName) == "string" then
+            local clean = getCleanName(rawName)
+            if clean ~= "[ HIDDEN ]" and clean ~= "[#HIDDENw]" and clean ~= "[`#HIDDEN`w]" then
+                baseName = clean
+                abcdOriginalNamesByNetId[netid] = clean
+            end
+        end
+        if not baseName or baseName == "" then return end
+        local key = normalizeSpinName(baseName)
+        local cached = spinNumbersByName[key]
+        local number = cached and cached.number or nil
+        local color = cached and cached.color or "`b"
+        sendSpinNameOnce(buildPlayerDisplayName(baseName, number, color, netid), netid)
+    end
+    local players = GetPlayerListSafe()
+    if type(players) == "table" then
+        for _, player in pairs(players) do
+            if type(player) == "table" then
+                restoreOne(player.netid or player.netID, player.name)
+            end
+        end
+    end
+    -- Explicitly restore our own nametag too, even when local player is absent from player list.
+    local getter = GetLocal or getLocal
+    if type(getter) == "function" then
+        local ok, me = pcall(getter)
+        if ok and type(me) == "table" then
+            restoreOne(me.netid or me.netID or me.netId, me.name)
+        end
+    end
+end
 local function isOnValidWorldForNameChange()
     return checkworld()
 end
@@ -2001,7 +2759,7 @@ local function applyCachedSpinNames()
             local netid = tonumber(player.netid or player.netID)
             local rawName = player.name
             if netid and type(rawName) == "string" and rawName ~= "" then
-                local baseName = getCleanName(rawName)
+                local baseName = abcdOriginalNamesByNetId[netid] or getCleanName(rawName)
                 local cached = spinNumbersByName[normalizeSpinName(baseName)]
                 if cached and cached.number and isOnValidWorldForNameChange() then
                     local color = tostring(cached.color or "`b")
@@ -2034,6 +2792,7 @@ local function startSpinRestore()
                 local players = GetPlayerListSafe()
                 if type(players) == "table" and next(players) ~= nil then
                     pcall(applyCachedSpinNames)
+                    if refreshHiddenNameTags then pcall(refreshHiddenNameTags) end
                 end
             end
         end
@@ -2078,7 +2837,6 @@ local startupPlayer = (type(GetLocal) == "function" and GetLocal()) or nil
 local startupName = (type(startupPlayer) == "table" and startupPlayer.name) or "Player"
 log("`9Hello, " .. tostring(startupName) .. " Welcome Back")
 Sleep(500)
-log("`bKamu Bermain Di `0Hari`9 "..hari.." `0Tanggal`c "..tanggal.." `0Bulan`c "..bulan.." `0 Tahun`9 "..tahun.."")
 log("`#Ketik /proxy untuk melihat command.")
 function openGazette()
     local currentPlayer = (type(GetLocal) == "function" and GetLocal()) or nil
@@ -2088,68 +2846,104 @@ set_default_color|`o
 set_bg_color|10, 10, 10, 180|
 set_border_color|180, 180, 180, 180|
 add_quick_exit|
-add_label_with_icon|big|`wPROXY COMMAND CENTER|left|32|
+add_label_with_icon|big|`wKOU PROXY COMMAND CENTER|left|32|
 add_spacer|small|
 add_image_button|btn_kou|/storage/emulated/0/Android/media/launcher.powerkuy.growlauncher/ScriptLua/kougazzete.rttex|0|0||
 add_textbox|`wWelcome back, ]] .. tostring(currentName) .. [[!|left|
-add_textbox|`wSelect a command from the list below.|left|
+add_smalltext|`7Command reference grouped by function. Type commands in chat.|
 add_spacer|small|
-add_label_with_icon|small|`wGENERAL|left|3524|
-add_textbox|`w/proxy - Show command menu|left|
+
+add_label_with_icon|small|`wGENERAL & MENUS|left|3524|
+add_textbox|`2/proxy `w- Open this command center|left|
+add_textbox|`2/modmenu `w- Open proxy feature menu|left|
+add_textbox|`2/option `w- Open checklist options|left|
+add_textbox|`2/setup `w- Open BTK / BJ setup|left|
+add_textbox|`2/chat `w- Open chat prefix settings|left|
+add_textbox|`2/spam `w- Open spam text settings|left|
+add_textbox|`2/logs `w- Open world logs|left|
 add_spacer|small|
-add_label_with_icon|small|`wLOCK COMMANDS|left|242|
-add_textbox|`w/daw - Drop all locks|left|
-add_textbox|`w/cd [AMOUNT] - Custom drop lock|left|
-add_textbox|`w/dw [AMOUNT] - Drop WL|left|
-add_textbox|`w/dd [AMOUNT] - Drop DL|left|
-add_textbox|`w/db [AMOUNT] - Drop BGL|left|
-add_textbox|`w/bal - Show WL balance|left|
-add_textbox|`w/cv - Fast BGL conversion|left|
+
+add_label_with_icon|small|`wLOCKS & CURRENCY|left|242|
+add_textbox|`9/daw `w- Drop all WL, DL and BGL|left|
+add_textbox|`9/cd [AMOUNT] `w- Drop custom amount in WL value|left|
+add_textbox|`9/dd [AMOUNT] `w- Drop DL value|left|
+add_textbox|`9/db [AMOUNT] `w- Drop BGL amount|left|
+add_textbox|`9/bal `w- Show WL balance|left|
+add_textbox|`9/cv `w- Toggle fast BGL conversion|left|
+add_textbox|`9/split [PERCENT] `w- Split/drop a percentage of locks|left|
+add_textbox|`9/drop [ITEM_ID] [AMOUNT] `w- Drop item by ID and amount|left|
+add_textbox|`9/arroz [AMOUNT] `w- Drop Arroz|left|
+add_textbox|`9/arroz1-4 [AMOUNT] `w- Drop Arroz to saved position|left|
 add_spacer|small|
-add_label_with_icon|small|`wWORLD CONTROL|left|242|
-add_textbox|`w/rejoin - Rejoin world|left|
-add_textbox|`w/relog - Relog character|left|
-add_textbox|`w/res - Fast respawn|left|
-add_textbox|`w/tp [X] [Y] - Teleport to coordinates|left|
-add_textbox|`w/checktile - Check tile|left|
-add_textbox|`w/weather [ID] - Change visual weather|left|
-add_textbox|`w/tb - Take block at tile|left|
+
+add_label_with_icon|small|`wWORLD & MOVEMENT|left|3524|
+add_textbox|`2/warp [WORLD] [DOOR] `w- Join world / door|left|
+add_textbox|`2/rejoin `w- Rejoin current/saved world|left|
+add_textbox|`2/relog `w- Exit and rejoin current world|left|
+add_textbox|`2/res `w- Respawn character|left|
+add_textbox|`2/tp [X] [Y] `w- Teleport to tile coordinates|left|
+add_textbox|`2/tp `w- Run take/teleport helper|left|
+add_textbox|`2/checktile `w- Toggle tile checking|left|
+add_textbox|`2/tb `w- Take block at tile|left|
+add_textbox|`2/scan `w- Scan floating items|left|
+add_textbox|`2/scanblock `w- Scan world blocks|left|
+add_textbox|`2/growscan `w- Open GrowScan menu|left|
+add_textbox|`2/nocollect `w- Toggle packet-11 collect blocking|left|
+add_textbox|`2/hideall `w- Hide all player names|left|
+add_textbox|`2/unhideall `w- Restore hidden player names|left|
+add_textbox|`2/hide [PLAYER] `w- Hide selected player name|left|
+add_textbox|`2/unhide [PLAYER] `w- Restore selected player name|left|
 add_spacer|small|
-add_label_with_icon|small|`wCSN HELPER|left|758|
-add_textbox|`w/setup - Show BJ setup|left|
-add_textbox|`w/bet [AMOUNT] - Set manual bet|left|
-add_textbox|`w/dt - Drop tax|left|
-add_textbox|`w/w1 - 4 [AMOUNT] - Drop lock to position|left|
-add_textbox|`w/pos1 - 4 - Save position|left|
-add_textbox|`w/remove1 - 4 - Remove saved position|left|
-add_textbox|`w/split [AMOUNT] - Split amount|left|
-add_textbox|`w/gd - Drop payout|left|
-add_textbox|`w/zzz - Show collected gems|left|
+
+add_label_with_icon|small|`wCSN / BETTING TOOLS|left|758|
+add_textbox|`e/bet [AMOUNT] `w- Calculate bet and payout|left|
+add_textbox|`e/settax [PERCENT] `w- Set tax percentage|left|
+add_textbox|`e/dt `w- Drop tax|left|
+add_textbox|`e/w1 [AMOUNT] `w- Drop payout for position 1|left|
+add_textbox|`e/w2 [AMOUNT] `w- Drop payout for position 2|left|
+add_textbox|`e/w3 [AMOUNT] `w- Drop payout for position 3|left|
+add_textbox|`e/w4 [AMOUNT] `w- Drop payout for position 4|left|
+add_textbox|`e/gd `w- Drop payout using configured mode|left|
+add_textbox|`e/pos1 - /pos4 `w- Save player positions 1-4|left|
+add_textbox|`e/remove1 - /remove4 `w- Clear saved positions 1-4|left|
+add_textbox|`e/reme `w- Set REME game mode|left|
+add_textbox|`e/leme `w- Set LEME game mode|left|
+add_textbox|`e/lewa `w- Set LEWA game mode|left|
 add_spacer|small|
-add_label_with_icon|small|`wADVANCED TOOLS|left|7188|
-add_textbox|`w/arroz [AMOUNT] - Drop Arroz|left|
-add_textbox|`w/arroz1 - 4 [AMOUNT] - Drop Arroz at position|left|
-add_textbox|`w/logs - Show world logs|left|
-add_textbox|`w/crime - Auto crime|left|
-add_textbox|`w/acc - Fast ACC|left|
-add_textbox|`w/pullall - Pull all players|left|
-add_textbox|`w/kickall - Kick all players|left|
-add_textbox|`w/banall - Ban all players|left|
-add_textbox|`w/blink - Set blink skin|left|
-add_textbox|`w/calc - Calculator|left|
-add_textbox|`w/ame - Auto /me|left|
-add_textbox|`w/drop [ID] [AMOUNT] - Drop item by ID|left|
+
+add_label_with_icon|small|`wVISUAL & PLAYER TOOLS|left|934|
+add_textbox|`b/weather [ID] `w- Set visual weather (ID 1-40)|left|
+add_textbox|`b/weather remove `w- Reset visual weather|left|
+add_textbox|`b/weatherid `w- Open weather selector|left|
+add_textbox|`b/blink `w- Toggle blinking skin|left|
+add_textbox|`b/ame `w- Toggle Auto /me|left|
+add_textbox|`b/acc `w- Toggle auto-accept access|left|
+add_textbox|`b/crime `w- Toggle auto crime|left|
+add_textbox|`b/gems `w- Toggle punch gems|left|
+add_textbox|`b/gemsrepeat `w- Toggle gems repeat|left|
+add_textbox|`b/zzz `w- Show collected gems|left|
 add_spacer|small|
-add_textbox|`wPROXY SYSTEM - COMMAND MENU - V1.0|left|
-end_dialog|gazz|Close|Let's Go!|
+
+add_label_with_icon|small|`wUTILITY & CALCULATOR|left|7188|
+add_textbox|`5/calc [EXPRESSION] `w- Calculate expression (example: /calc 10+20)|left|
+add_textbox|`5/acc `w- Toggle fast access acceptance|left|
+add_textbox|`5/warp [WORLD] [DOOR] `w- Warp to destination|left|
+add_textbox|`5/removeweather `w- Reset visual weather|left|
+add_textbox|`5/weather reset `w- Reset visual weather|left|
+add_spacer|small|
+add_smalltext|`7Commands with [AMOUNT], [ID], [X/Y] or [PLAYER] require arguments.|
+add_smalltext|`7Only commands supported by this script are listed here.|
+add_spacer|small|
+add_button|proxy_close|`4Close|
+end_dialog|gazz|||
 ]]
     dialog(gazette)
 end
 openGazette()
-local savedRandomColor = pref:get("spam_text_random_color", false)
+local savedRandomColor = prefGetSafe("spam_text_random_color", false)
 local spamText = {
-    message = tostring(pref:get("spam_text_message", "Hello World!")),
-    interval = math.max(1000, tonumber(pref:get("spam_text_interval", 3000)) or 3000),
+    message = tostring(prefGetSafe("spam_text_message", "Hello World!")),
+    interval = math.max(1000, tonumber(prefGetSafe("spam_text_interval", 3000)) or 3000),
     randomColor = savedRandomColor == true or savedRandomColor == "1" or savedRandomColor == "true",
     running = false
 }
@@ -2212,9 +3006,9 @@ local function handleSpamTextDialog(packet)
             end
         end
         local ok, err = pcall(function()
-            pref:set("spam_text_message", spamText.message)
-            pref:set("spam_text_interval", spamText.interval)
-            pref:set("spam_text_random_color", spamText.randomColor)
+            prefSetSafe("spam_text_message", spamText.message)
+            prefSetSafe("spam_text_interval", spamText.interval)
+            prefSetSafe("spam_text_random_color", spamText.randomColor)
             pref:save()
         end)
         if ok then
@@ -2387,6 +3181,30 @@ local function gsHandleDialogReturn(str)
     return false
 end
 
+-- Run drop workflows in a worker thread so Sleep/network waits never block
+-- the outgoing packet hook and freeze the game UI during multi-batch drops.
+local abcdDropTaskBusy = false
+local function runAbcdDropTask(label, callback)
+    if abcdDropTaskBusy then
+        ontext("`4[ DROP BUSY ] Another drop operation is still running.")
+        return false
+    end
+    if type(callback) ~= "function" then return false end
+
+    -- Execute immediately in the current command hook. No runThread scheduling
+    -- and no Sleep are inserted before the drop packets.
+    abcdDropTaskBusy = true
+    local ok, err = pcall(callback)
+    abcdDropTaskBusy = false
+    if not ok then
+        log("`4[Drop] " .. tostring(label) .. " error: " .. tostring(err))
+        ontext("`4Drop " .. tostring(label) .. " failed.")
+        return false
+    end
+    return true
+end
+
+-- Names hidden from player name tags (case-insensitive).
 function hook(packetType, str, packet)
     str = tostring(str or "")
     local chatInput = nil
@@ -2407,6 +3225,102 @@ dialog(mmenu)
             return true
         end
         return input:sub(1, #expected + 1) == expected .. " "
+    end
+
+    if packetType == 2 and cmd("/warp") then
+        local destination = tostring(chatInput or ""):match("^%s*/warp%s+(.+)%s*$")
+        if destination then
+            warpDestination(destination, "Destination")
+        else
+            ontext("`4Usage: /warp world|doorID (example: /warp projectkou|23)")
+        end
+        return true
+    end
+
+    -- NO COLLECT COMMAND
+    if packetType == 2 and chatInput and input == "/nocollect" then
+        abcdNoCollect = not abcdNoCollect
+        if abcdNoCollect then
+            log("`2[No Collect] `wON - packet 11 diblokir, item tidak akan di-take.")
+            if type(ontext) == "function" then ontext("`2[ NO COLLECT ] ENABLED") end
+        else
+            log("`4[No Collect] `wOFF - packet 11 kembali diizinkan.")
+            if type(ontext) == "function" then ontext("`4[ NO COLLECT ] DISABLED") end
+        end
+        return true
+    end
+
+    -- HIDE NAME TAG COMMANDS
+    if packetType == 2 and chatInput then
+        local hideAllCommand = chatInput:match("^%s*/hideall%s*$")
+        local unhideAllCommand = chatInput:match("^%s*/unhideall%s*$")
+        local hideTarget = chatInput:match("^%s*/hide%s+(.+)%s*$")
+        local unhideTarget = chatInput:match("^%s*/unhide%s+(.+)%s*$")
+
+        if hideAllCommand then
+            if not checkworld() then
+                log("`4[Hide Name] `wMasuk world terlebih dahulu.")
+            else
+                cacheOriginalPlayerNames()
+                abcdHideAllNames = true
+                saveAbcdHiddenNames()
+                invalidateNameDisplayCache()
+                if refreshHiddenNameTags then pcall(refreshHiddenNameTags) end
+                log("`2[Hide Name] `wSemua nametag di world disembunyikan.")
+            end
+            return true
+        end
+
+        if unhideAllCommand then
+            -- Restore every player, including the local player's name.
+            abcdHideAllNames = false
+            for hiddenKey in pairs(abcdHiddenNames) do
+                abcdHiddenNames[hiddenKey] = nil
+            end
+            cacheOriginalPlayerNames()
+            saveAbcdHiddenNames()
+            invalidateNameDisplayCache()
+            if refreshHiddenNameTags then pcall(refreshHiddenNameTags) end
+            log("`2[Hide Name] `wSemua nametag, termasuk nama sendiri, dikembalikan.")
+            return true
+        end
+
+        if hideTarget then
+            hideTarget = hideTarget:gsub("^%s*(.-)%s*$", "%1")
+            if hideTarget:lower() == "list" then
+                log("`9[Hide Name] `wHidden names:")
+                local found = false
+                for hiddenName in pairs(abcdHiddenNames) do
+                    found = true
+                    log("`7- `w" .. hiddenName)
+                end
+                if abcdHideAllNames then log("`7- `wALL PLAYERS (Hide All ON)") end
+                if not found and not abcdHideAllNames then log("`7No names are hidden.") end
+            elseif hideTarget ~= "" then
+                local key = hideTarget:gsub("`.", ""):lower():match("^%s*(.-)%s*$") or hideTarget:lower()
+                abcdHiddenNames[key] = hideTarget
+                saveAbcdHiddenNames()
+                invalidateNameDisplayCache()
+                if refreshHiddenNameTags then pcall(refreshHiddenNameTags) end
+                log("`2[Hide Name] `w" .. hideTarget .. " `2will appear as [ HIDDEN ].")
+            end
+            return true
+        end
+
+        if unhideTarget then
+            unhideTarget = unhideTarget:gsub("^%s*(.-)%s*$", "%1")
+            local key = unhideTarget:gsub("`.", ""):lower():match("^%s*(.-)%s*$") or unhideTarget:lower()
+            if abcdHiddenNames[key] then
+                abcdHiddenNames[key] = nil
+                saveAbcdHiddenNames()
+                invalidateNameDisplayCache()
+                if refreshHiddenNameTags then pcall(refreshHiddenNameTags) end
+                log("`2[Hide Name] `w" .. unhideTarget .. " `2is no longer hidden.")
+            else
+                log("`4[Hide Name] `wName is not in the hidden list.")
+            end
+            return true
+        end
     end
     -- GrowScan button handlers: accept both JSON UI aliases and dialog-return packets.
     -- Do not gate dialog opening on checkworld(); show the dialog first and let the
@@ -2556,8 +3470,8 @@ dialog(mmenu)
         chatAutoMeEnabled = not chatAutoMeEnabled
         auto_me_mode = chatAutoMeEnabled
         saveChatPrefixConfig()
-        ontext("`9Auto /me : " .. (chatAutoMeEnabled and "`2ON" or "`4OFF"))
-        log("`9Auto /me : " .. (chatAutoMeEnabled and "`2ON" or "`4OFF"))
+        ontext("`9AUTO /ME: " .. (chatAutoMeEnabled and "`2ON" or "`4OFF"))
+        log("`9AUTO /ME: " .. (chatAutoMeEnabled and "`2ON" or "`4OFF"))
         return true
     end
 if cmd("/spam") then
@@ -2657,11 +3571,13 @@ add_button_with_icon|setupbtkk|`wBTK Setup|staticPurpleFrame|340|
 add_button_with_icon|weatherr|`wWeather|staticPurpleFrame|934|
 add_button_with_icon|auto_crime|`wAuto Crime|staticPurpleFrame|2380|
 add_button_with_icon|friends|`wSocial|staticPurpleFrame|9474|
+
 add_spacer|small|
 add_button_with_icon||END_LIST|noflags|0||
 add_textbox|`wMore Tools|left|
 text_scaling_string|SubsToIptxtxD|
 add_button_with_icon|spammode|`wSpam Mode|staticPurpleFrame|5770|
+add_button_with_icon|open_chat_menu|`wChat|staticPurpleFrame|1250|
 add_button_with_icon|open_logs|`wLogs|staticPurpleFrame|1752|
 add_spacer|small|
 add_button_with_icon||END_LIST|noflags|0||
@@ -2737,25 +3653,78 @@ end
     end
 if cmd("/relog") then
     if not checkworld() then
-        ontext("`4Wait until you are fully inside a world.")
+        ontext("`4[ RELOG ] Wait until you are fully inside a world.")
         return true
     end
-    local wname = GetWorldName()
-    if wname and wname ~= "" and wname ~= "EXIT" then
-        relogWorld = wname
-        relogPending = true
-        SendPacket(3, "action|quit_to_exit")
-    else
-        ontext("`4You are not currently in a world.")
+
+    local currentWorld = ""
+    if type(GetWorldName) == "function" then
+        local ok, value = pcall(GetWorldName)
+        if ok and type(value) == "string" then
+            currentWorld = value:gsub("^%s*(.-)%s*$", "%1")
+        end
     end
+
+    -- Relog returns to the exact world where /relog was issued.
+    -- Do not use the SAVE WORLD destination here.
+    local destination = currentWorld
+    if destination == "" or destination:upper() == "EXIT" then
+        ontext("`4[ RELOG ] Current world name is unavailable.")
+        return true
+    end
+    if relogPending then
+        ontext("`9[ RELOG ] Already in progress.")
+        return true
+    end
+
+    relogWorld = destination
+    relogPending = true
+
+    -- Send the exit packet before overlays, logs, or thread creation.
+    -- This makes the packet the very next operation after setting relog state.
+    SendPacket(3, "action|quit_to_exit")
+
+    runThread(function()
+        local exited = false
+
+        -- Ultra-fast polling: check every 5ms for the world exit.
+        -- The actual disconnect/exit is still controlled by the game server.
+        for attempt = 1, 600 do
+            Sleep(5)
+
+            local worldName = ""
+            if type(GetWorldName) == "function" then
+                local ok, value = pcall(GetWorldName)
+                if ok and type(value) == "string" then
+                    worldName = value
+                end
+            end
+
+            worldName = worldName:gsub("^%s*(.-)%s*$", "%1"):upper()
+            if worldName == "" or worldName == "EXIT"
+                or worldName == "LOADING" or worldName == "CONNECTING"
+                or not checkworld() then
+                exited = true
+                break
+            end
+        end
+
+        local target = relogWorld
+        if exited and type(target) == "string" and target ~= "" then
+            -- Rejoin immediately after exit detection; no extra settle delay.
+            warpDestination(target, "Relog")
+            relogPending = false
+            ontext("`2[ RELOG ] Rejoining `w" .. target)
+        else
+            relogPending = false
+            ontext("`4[ RELOG ] Exit was not detected. Try /relog again.")
+        end
+    end)
     return true
 end
-if relogPending and str:find("action|quit_to_exit", 1, true) then
-        return false
-    end
 if cmd("/rejoin") then
 if not checkworld() then
-    ontext("`4Wait until you are fully inside a world.")
+    ontext("`4[ WORLD CHECK ] Wait until you are fully inside a world.")
     return true
 end
 SendPacket(3,"action|join_request\nname|"..GetWorldName())
@@ -2777,9 +3746,14 @@ if str:find("buttonClicked|btkbutton") then
 btk()
 return true
 end
-if str:find("buttonClicked|spammode") then
-openSpamTextDialog()
-return true
+if str:find("buttonClicked|open_chat_menu", 1, true) then
+    openChatPrefixMenu()
+    return true
+end
+
+if str:find("buttonClicked|spammode", 1, true) then
+    openSpamTextDialog()
+    return true
 end
     if str:find("buttonClicked|Save", 1, true) then
         blink_color = getCheckbox(
@@ -2787,7 +3761,7 @@ end
             "blink_color",
             blink_color
         )
-        pref:set("blink_color", blink_color)
+        prefSetSafe("blink_color", blink_color)
         pref:save()
         applyChecklistBlink()
         log("`2Checklist Saved")
@@ -2807,7 +3781,8 @@ return true
 end
 if str:find("buttonClicked|visual_gems_mode") then
 visual_gems_mode = not visual_gems_mode
-ontext("`9Visual Gems Mode : " .. (visual_gems_mode and "`2ON" or "`4OFF"))
+saveGemToggleConfig()
+ontext("`9VISUAL GEMS MODE: " .. (visual_gems_mode and "`2ON" or "`4OFF"))
 return true
 end
 local weatherChoice = str:match("buttonClicked|weather_(%d+)")
@@ -2815,7 +3790,7 @@ if weatherChoice then
     weatherChoice = tonumber(weatherChoice)
     if weatherChoice >= 1 and weatherChoice <= 40 then
         savedWeather = weatherChoice
-        pref:set("saved_weather", savedWeather)
+        prefSetSafe("saved_weather", savedWeather)
         pref:save()
         applySavedVisualWeather()
         return true
@@ -2848,117 +3823,117 @@ if str:find("dialog_name|kou_floating_dialog") then
 end
 if str:find("buttonClicked|posplayer1") then
 player1loc = true
-log("`9Please Punch Display")
-ontext("`9Please Punch Display")
+log("`9[ ACTION REQUIRED ] Punch the display.")
+ontext("`9[ ACTION REQUIRED ] Punch the display.")
 return true
 elseif str:find("buttonClicked|posplayer2") then
 player2loc = true
-log("`9Please Punch Display")
-ontext("`9Please Punch Display")
+log("`9[ ACTION REQUIRED ] Punch the display.")
+ontext("`9[ ACTION REQUIRED ] Punch the display.")
 return true
 end
 if str:find("buttonClicked|posplayer3") then
 player3loc = true
-log("`9Please Punch Display")
-ontext("`9Please Punch Display")
+log("`9[ ACTION REQUIRED ] Punch the display.")
+ontext("`9[ ACTION REQUIRED ] Punch the display.")
 return true
 elseif str:find("buttonClicked|posplayer4") then
 player4loc = true
-log("`9Please Punch Display")
-ontext("`9Please Punch Display")
+log("`9[ ACTION REQUIRED ] Punch the display.")
+ontext("`9[ ACTION REQUIRED ] Punch the display.")
 return true
 end
 if str:find("buttonClicked|gemsright1") then
 gemsright1 = true
-log("`9Please Punch Chand")
-ontext("`9Please Punch Chand")
+log("`9[ ACTION REQUIRED ] Punch the chandelier.")
+ontext("`9[ ACTION REQUIRED ] Punch the chandelier.")
 return true
 elseif str:find("buttonClicked|gemsright2") then
 gemsright2 = true
-log("`9Please Punch Chand")
-ontext("`9Please Punch Chand")
+log("`9[ ACTION REQUIRED ] Punch the chandelier.")
+ontext("`9[ ACTION REQUIRED ] Punch the chandelier.")
 return true
 elseif str:find("buttonClicked|gemsright3") then
 gemsright3 = true
-log("`9Please Punch Chand")
-ontext("`9Please Punch Chand")
+log("`9[ ACTION REQUIRED ] Punch the chandelier.")
+ontext("`9[ ACTION REQUIRED ] Punch the chandelier.")
 return true
 elseif str:find("buttonClicked|gemsright4") then
 gemsright4 = true
-log("`9Please Punch Chand")
-ontext("`9Please Punch Chand")
+log("`9[ ACTION REQUIRED ] Punch the chandelier.")
+ontext("`9[ ACTION REQUIRED ] Punch the chandelier.")
 return true
 elseif str:find("buttonClicked|gemsright5") then
 gemsright5 = true
-log("`9Please Punch Chand")
-ontext("`9Please Punch Chand")
+log("`9[ ACTION REQUIRED ] Punch the chandelier.")
+ontext("`9[ ACTION REQUIRED ] Punch the chandelier.")
 return true
 elseif str:find("buttonClicked|gemsright6") then
 gemsright6 = true
-log("`9Please Punch Chand")
-ontext("`9Please Punch Chand")
+log("`9[ ACTION REQUIRED ] Punch the chandelier.")
+ontext("`9[ ACTION REQUIRED ] Punch the chandelier.")
 return true
 elseif str:find("buttonClicked|gemsright7") then
 gemsright7 = true
-log("`9Please Punch Chand")
-ontext("`9Please Punch Chand")
+log("`9[ ACTION REQUIRED ] Punch the chandelier.")
+ontext("`9[ ACTION REQUIRED ] Punch the chandelier.")
 return true
 elseif str:find("buttonClicked|gemsright8") then
 gemsright8 = true
-log("`9Please Punch Chand")
-ontext("`9Please Punch Chand")
+log("`9[ ACTION REQUIRED ] Punch the chandelier.")
+ontext("`9[ ACTION REQUIRED ] Punch the chandelier.")
 return true
 end
 if str:find("buttonClicked|gemsleft1") then
 gemsleft1 = true
-log("`9Please Punch Chand")
-ontext("`9Please Punch Chand")
+log("`9[ ACTION REQUIRED ] Punch the chandelier.")
+ontext("`9[ ACTION REQUIRED ] Punch the chandelier.")
 return true
 elseif str:find("buttonClicked|gemsleft2") then
 gemsleft2 = true
-log("`9Please Punch Chand")
-ontext("`9Please Punch Chand")
+log("`9[ ACTION REQUIRED ] Punch the chandelier.")
+ontext("`9[ ACTION REQUIRED ] Punch the chandelier.")
 return true
 elseif str:find("buttonClicked|gemsleft3") then
 gemsleft3 = true
-log("`9Please Punch Chand")
-ontext("`9Please Punch Chand")
+log("`9[ ACTION REQUIRED ] Punch the chandelier.")
+ontext("`9[ ACTION REQUIRED ] Punch the chandelier.")
 return true
 elseif str:find("buttonClicked|gemsleft4") then
 gemsleft4 = true
-log("`9Please Punch Chand")
-ontext("`9Please Punch Chand")
+log("`9[ ACTION REQUIRED ] Punch the chandelier.")
+ontext("`9[ ACTION REQUIRED ] Punch the chandelier.")
 return true
 elseif str:find("buttonClicked|gemsleft5") then
 gemsleft5 = true
-log("`9Please Punch Chand")
-ontext("`9Please Punch Chand")
+log("`9[ ACTION REQUIRED ] Punch the chandelier.")
+ontext("`9[ ACTION REQUIRED ] Punch the chandelier.")
 return true
 elseif str:find("buttonClicked|gemsleft6") then
 gemsleft6 = true
-log("`9Please Punch Chand")
-ontext("`9Please Punch Chand")
+log("`9[ ACTION REQUIRED ] Punch the chandelier.")
+ontext("`9[ ACTION REQUIRED ] Punch the chandelier.")
 return true
 elseif str:find("buttonClicked|gemsleft7") then
 gemsleft7 = true
-log("`9Please Punch Chand")
-ontext("`9Please Punch Chand")
+log("`9[ ACTION REQUIRED ] Punch the chandelier.")
+ontext("`9[ ACTION REQUIRED ] Punch the chandelier.")
 return true
 elseif str:find("buttonClicked|gemsleft8") then
 gemsleft8 = true
-log("`9Please Punch Chand")
-ontext("`9Please Punch Chand")
+log("`9[ ACTION REQUIRED ] Punch the chandelier.")
+ontext("`9[ ACTION REQUIRED ] Punch the chandelier.")
 return true
 elseif str:find("buttonClicked|backpos") then
 backpos = true
-log("`9Punch Position Back")
-ontext("`9Punch Position Back")
+log("`9[ POSITION SAVED ] Punch return position.")
+ontext("`9[ POSITION SAVED ] Punch return position.")
 return true
 end
 if cmd("/checktile") then
 checktile = not checktile
-ontext("`2Checktile: " .. (checktile and "`2ON" or "`4OFF"))
-log("`2Checktile: " .. (checktile and "`2ON" or "`4OFF"))
+ontext("`2TILE CHECK: " .. (checktile and "`2ON" or "`4OFF"))
+log("`2TILE CHECK: " .. (checktile and "`2ON" or "`4OFF"))
 return true
 end
 if str:find("buttonClicked|fcbgl") or cmd("/cv") then
@@ -2967,102 +3942,250 @@ return true
 end
 if str:find("buttonClicked|auto_crime") or cmd("/crime") then
 autocrime = not autocrime
-ontext("`2Auto Crime: " .. (autocrime and "`2ON" or "`4OFF"))
+ontext("`2AUTO CRIME: " .. (autocrime and "`2ON" or "`4OFF"))
 return true
 end
-     if string.match(input, "/arroz (%d+)") then
-jumlah = string.match(input, "/arroz (%d+)")
-dropItem(4604,jumlah)
-ontalk("`2Succesfully Drop `0"..jumlah.." `9Arroz!")
-log("`2Succesfully Drop `0"..jumlah.." `9Arroz!")
-return true
-end
+     local arrozAmount = input:match("^/arroz%s+(%d+)$")
+     if arrozAmount then
+         local amount = tonumber(arrozAmount)
+         runAbcdDropTask("Arroz", function()
+             local ok, dropped = safeDropItem(4604, amount, true)
+             if ok then
+                 ontalk("`2[ DROP COMPLETE ] `0" .. dropped .. " `9Arroz delivered!")
+                 log("`2[ DROP COMPLETE ] `0" .. dropped .. " `9Arroz delivered!")
+             end
+         end)
+         return true
+     end
 local amount = input:match("^/arroz%d+ (%d+)$")
 if amount then
-    if input:match("^/arroz1 ") then
-        execute_arroz(1, tonumber(amount))
-    elseif input:match("^/arroz2 ") then
-        execute_arroz(2, tonumber(amount))
-    elseif input:match("^/arroz3 ") then
-        execute_arroz(3, tonumber(amount))
-    elseif input:match("^/arroz4 ") then
-        execute_arroz(4, tonumber(amount))
+    local mode = tonumber(input:match("^/arroz([1-4]) "))
+    if mode then
+        runAbcdDropTask("Arroz" .. tostring(mode), function()
+            execute_arroz(mode, tonumber(amount))
+        end)
     end
     return true
 end
-if string.match(input, "/dd (%d+)") then
-local amount = string.match(input, "/dd (%d+)")
-local cur_dl, cur_bgl = inv(1796), inv(7188)
-local b_drop = math.floor(amount / 100)
-local d_drop = amount % 100
-if cur_bgl < b_drop then
-local diff = b_drop - cur_bgl
-b_drop = cur_bgl
-d_drop = d_drop + (diff * 100)
-end
-local max_dl_100s = math.floor(cur_dl / 100)
-local replace_bgl = math.min(max_dl_100s, b_drop)
-b_drop = b_drop - replace_bgl
-d_drop = d_drop + (replace_bgl * 100)
-if cur_dl < d_drop then wear(7188) end
-if b_drop > 0 then autodrop(7188, b_drop) end
-if d_drop > 0 then autodrop(1796, d_drop) end
-ontext("`2Dropped: `9" .. b_drop .. " BGL  `9" .. d_drop .. " DL  `90 WL")
-ontalk("`2Dropped: `9" .. b_drop .. " BGL  `9" .. d_drop .. " DL  `90 WL")
-log("`2Dropped: `9" .. b_drop .. " BGL  `9" .. d_drop .. " DL  `90 WL")
-return true
+if string.match(input, "^/dd (%d+)$") then
+    local amount = tonumber(string.match(input, "^/dd (%d+)$"))
+    runAbcdDropTask("DD", function()
+        local cur_dl, cur_bgl = inv(1796), inv(7188)
+        local totalDLValue = (cur_bgl * 100) + cur_dl
+        if totalDLValue < amount then
+            ontext("`4DD dibatalkan: saldo DL tidak cukup. Diminta " .. tostring(amount) .. ", tersedia " .. tostring(totalDLValue) .. ".")
+            log("`4[DD] Dibatalkan sebelum drop: requested " .. tostring(amount) .. " DL, available " .. tostring(totalDLValue) .. " DL.")
+            return
+        end
+        local b_drop = math.floor(amount / 100)
+        local d_drop = amount % 100
+        if cur_bgl < b_drop then
+            local diff = b_drop - cur_bgl
+            b_drop = cur_bgl
+            d_drop = d_drop + (diff * 100)
+        end
+        local max_dl_100s = math.floor(cur_dl / 100)
+        local replace_bgl = math.min(max_dl_100s, b_drop)
+        b_drop = b_drop - replace_bgl
+        d_drop = d_drop + (replace_bgl * 100)
+        if cur_dl < d_drop then wear(7188) end
+        local okB, gotB = true, 0
+        local okD, gotD = true, 0
+        if b_drop > 0 then okB, gotB = autodrop(7188, b_drop, true, true) end
+        if okB and d_drop > 0 then okD, gotD = autodrop(1796, d_drop, true, true) end
+        if okB and okD and gotB == b_drop and gotD == d_drop then
+            local parts = {}
+            if gotB > 0 then table.insert(parts, tostring(gotB) .. " BGL") end
+            if gotD > 0 then table.insert(parts, tostring(gotD) .. " DL") end
+            notifyDropSummary(parts)
+        else
+            ontext("`4DD drop belum terkonfirmasi. Log sukses dibatalkan.")
+            log("`4[DD] Drop tidak lengkap/terkonfirmasi.")
+        end
+    end)
+    return true
 end
 if string.match(input, "^/db (%d+)$") then
     local jumlah = tonumber(string.match(input, "^/db (%d+)$"))
     if jumlah > 0 then
-        dropItem(7188, jumlah)
-        ontalk("`2Successfully Dropped `0" .. jumlah .. " `eBlue Gem Locks!")
-        log("`2Successfully Dropped `0" .. jumlah .. " `eBlue Gem Locks!")
+        runAbcdDropTask("DB", function()
+            local ok, dropped = safeDropItem(7188, jumlah, true)
+            if ok then
+                notifyDropSummary({tostring(dropped) .. " BGL"})
+            end
+        end)
     end
     return true
 end
-if string.match(input, "/cd (%d+)") then
-local target = string.match(input, "/cd (%d+)")
-local b_drop = math.floor(target / 10000)
-local rem = target % 10000
-if inv(7188) < b_drop then
-rem = rem + ((b_drop - inv(7188)) * 10000)
-b_drop = inv(7188)
-end
-local d_drop = math.floor(rem / 100)
-local w_drop = rem % 100
-if inv(242) < w_drop then
-if inv(1796) > d_drop then wear(1796)
-elseif inv(7188) > b_drop then wear(7188); wear(1796) end
-end
-if inv(1796) < d_drop and inv(7188) > b_drop then wear(7188) end
-if b_drop > 0 then autodrop(7188, b_drop) end
-if d_drop > 0 then autodrop(1796, d_drop) end
-if w_drop > 0 then autodrop(242, w_drop) end
-    local result =
-        "`2Dropped: `9" .. b_drop ..
-        " BGL  `9" .. d_drop ..
-        " DL  `9"..w_drop..
-        " WL"
-    ontext(result)
-    log(result)
-    ontalk(result)
-return true
+if string.match(input, "^/cd (%d+)$") then
+    local target = tonumber(string.match(input, "^/cd (%d+)$"))
+    if abcdDropTaskBusy then
+        ontext("`4[ DROP BUSY ] Another drop operation is still running.")
+        return true
+    end
+    abcdDropTaskBusy = true
+    runThread(function()
+        local taskOK, taskErr = pcall(function()
+        if not checkworld() or target <= 0 then return end
+
+        -- /cd amount is expressed in WL value. First ensure there is enough
+        -- total currency, then convert DL only when the remaining WL portion
+        -- cannot be covered by the current WL stack.
+        local function totalBalanceWL()
+            return (tonumber(inv(7188)) or 0) * 10000
+                + (tonumber(inv(1796)) or 0) * 100
+                + (tonumber(inv(242)) or 0)
+        end
+
+        local available = totalBalanceWL()
+        if available < target then
+            ontext("`4CD cancelled: insufficient balance. Need " ..
+                tostring(target) .. " WL, available " .. tostring(available) .. " WL.")
+            log("`4[CD] Cancelled: insufficient total balance.")
+            return
+        end
+
+        local function calculateDropAmounts()
+            local bgl = tonumber(inv(7188)) or 0
+            local dl = tonumber(inv(1796)) or 0
+            local wl = tonumber(inv(242)) or 0
+
+            local b_drop = math.floor(target / 10000)
+            b_drop = math.min(b_drop, bgl)
+            local remaining = target - (b_drop * 10000)
+
+            local d_drop = math.floor(remaining / 100)
+            d_drop = math.min(d_drop, dl)
+            remaining = remaining - (d_drop * 100)
+
+            local w_drop = remaining
+            return b_drop, d_drop, w_drop, dl, wl
+        end
+
+        local b_drop, d_drop, w_drop, dl_before, wl_before = calculateDropAmounts()
+
+        -- If WL remainder is not available but DL exists, equip DL to convert
+        -- it into WL. Wait for the backpack update before recalculating; do not
+        -- proceed using stale inventory values.
+        if wl_before < w_drop and dl_before > d_drop then
+            local neededWL = w_drop - wl_before
+            local convertCount = math.ceil(neededWL / 100)
+            for _ = 1, convertCount do
+                if not checkworld() then return end
+                local beforeDL = tonumber(inv(1796)) or 0
+                local beforeWL = tonumber(inv(242)) or 0
+                if beforeDL <= d_drop then break end
+                if not wear(1796) then break end
+
+                local converted = false
+                for attempt = 1, 40 do
+                    if not checkworld() then return end
+                    local nowDL = tonumber(inv(1796)) or 0
+                    local nowWL = tonumber(inv(242)) or 0
+                    if nowDL < beforeDL and nowWL > beforeWL then
+                        converted = true
+                        break
+                    end
+                    Sleep(50)
+                end
+                if not converted then
+                    ontext("`4CD paused: DL-to-WL conversion was not confirmed.")
+                    log("`4[CD] DL-to-WL conversion not confirmed; drop aborted.")
+                    return
+                end
+            end
+            b_drop, d_drop, w_drop = calculateDropAmounts()
+        end
+
+        -- Final preflight against the live inventory after conversion.
+        if (tonumber(inv(7188)) or 0) < b_drop
+            or (tonumber(inv(1796)) or 0) < d_drop
+            or (tonumber(inv(242)) or 0) < w_drop then
+            ontext("`4CD cancelled: denomination balance is still insufficient.")
+            log("`4[CD] Preflight failed after conversion.")
+            return
+        end
+
+        -- Send BGL, DL and WL drop packet pairs back-to-back. For example,
+        -- /cd 105 sends 1 DL and 5 WL without waiting between the two drops.
+        local entries = {
+            {id = 7188, amount = b_drop},
+            {id = 1796, amount = d_drop},
+            {id = 242, amount = w_drop}
+        }
+        local dropOK, confirmed = dropMultipleImmediate(entries)
+        local gotB = confirmed[7188] or 0
+        local gotD = confirmed[1796] or 0
+        local gotW = confirmed[242] or 0
+
+        if dropOK and gotB == b_drop and gotD == d_drop and gotW == w_drop then
+            local parts = {}
+            if gotB > 0 then table.insert(parts, tostring(gotB) .. " BGL") end
+            if gotD > 0 then table.insert(parts, tostring(gotD) .. " DL") end
+            if gotW > 0 then table.insert(parts, tostring(gotW) .. " WL") end
+            notifyDropSummary(parts)
+        else
+            ontext("`4CD failed: drop was not confirmed. No success notification sent.")
+            log("`4[CD] One or more denomination drops were not confirmed.")
+        end
+        end)
+        abcdDropTaskBusy = false
+        if not taskOK then
+            log("`4[CD] Worker error: " .. tostring(taskErr))
+            ontext("`4CD failed. Check the system log.")
+        end
+    end)
+    return true
 end
 if cmd("/bal") then
-local hailto = inv(242) + (inv(1796) * 100) + (inv(7188) * 10000)
-log("`2Balance: `9"..hailto.."`2 WL (`9"..inv(7188).." `2BGL, `9"..inv(1796).." `2DL, `9"..inv(242).." `2WL).")
+showBalanceSystemLog()
 return true
 end
 if cmd("/daw") then
-        local wl, dl, bgl = inv(242), inv(1796), inv(7188)
-        if wl > 0 then autodrop(242, wl) end
-        if dl > 0 then autodrop(1796, dl) end
-        if bgl > 0 then autodrop(7188, bgl) end
-return true
+    runAbcdDropTask("DAW", function()
+        if not checkworld() then return end
+
+        -- Snapshot and preflight all denominations before dropping anything.
+        local wl = tonumber(inv(242)) or 0
+        local dl = tonumber(inv(1796)) or 0
+        local bgl = tonumber(inv(7188)) or 0
+        local snapshot = {
+            { id = 242, amount = wl, label = "WL" },
+            { id = 1796, amount = dl, label = "DL" },
+            { id = 7188, amount = bgl, label = "BGL" }
+        }
+
+        for _, item in ipairs(snapshot) do
+            if item.amount > 0 and (tonumber(inv(item.id)) or 0) < item.amount then
+                log("`4[ DAW ABORTED ] Inventory changed before drop. Nothing else was sent.")
+                return
+            end
+        end
+
+        local okW, gotW = true, 0
+        local okD, gotD = true, 0
+        local okB, gotB = true, 0
+
+        -- Packets are sent immediately; only the post-send server confirmation
+        -- is awaited before moving to the next denomination.
+        if wl > 0 then okW, gotW = autodrop(242, wl, true, true) end
+        if okW and dl > 0 then okD, gotD = autodrop(1796, dl, true, true) end
+        if okW and okD and bgl > 0 then okB, gotB = autodrop(7188, bgl, true, true) end
+
+        if okW and okD and okB and gotW == wl and gotD == dl and gotB == bgl then
+            local result = "`2Dropped: `9" .. bgl .. " BGL  `9" .. dl .. " DL  `9" .. wl .. " WL"
+            ontext(result); ontalk(result); log(result)
+        else
+            log("`4[ DAW PENDING ] WL " .. tostring(gotW) .. "/" .. tostring(wl)
+                .. " | DL " .. tostring(gotD) .. "/" .. tostring(dl)
+                .. " | BGL " .. tostring(gotB) .. "/" .. tostring(bgl))
+        end
+    end)
+    return true
 end
         if cmd("/gemsrepeat") or str:find("buttonClicked|gems_repeat") then
         gemsrepeat = not gemsrepeat
+        saveGemToggleConfig()
         ontext("`2Gems Repeat : " .. (gemsrepeat and "`2ON" or "`4OFF"))
         runThread(function()
 repeatgems()
@@ -3126,8 +4249,8 @@ action|dialog_return
 dialog_name|setupcoy
 taxkuy|(%d+%.?%d*)]]) then
 taxset = str:match("taxkuy|(%d+%.?%d*)")
-ontalk("`4Tax Set To : `9"..taxset.."")
-log("`4Tax Set To : `9"..taxset.."")
+ontalk("`4TAX SET TO: `9"..taxset.."")
+log("`4TAX SET TO: `9"..taxset.."")
 return true
   end
 if str:find("/settax (%d+%.?%d*)") then
@@ -3135,71 +4258,71 @@ if str:find("/settax (%d+%.?%d*)") then
     if taxset and taxset >= 0 and taxset <= 100 then
         ontext("`2Tax set to: `w" .. taxset .. "%")
     else
-        ontext("`4Tax must be between 0 and 100.")
+        ontext("`4[ TAX ERROR ] Tax must be between 0 and 100.")
     end
     return true
 end
     if cmd("/acc") then
         auto_accept_mode = not auto_accept_mode
-        ontext("`2Auto Accept Access Mode: " .. (auto_accept_mode and "`2ON" or "`4OFF"))
+        ontext("`2AUTO-ACCEPT ACCESS: " .. (auto_accept_mode and "`2ON" or "`4OFF"))
         return true
     end
   if cmd("/gems") then
   punchgems = not punchgems
-  ontext("`2PunchGems: " .. (punchgems and "`2ON" or "`4OFF"))
-  log("`2PunchGems: " .. (punchgems and "`2ON" or "`4OFF"))
+  ontext("`2PUNCH GEMS: " .. (punchgems and "`2ON" or "`4OFF"))
+  log("`2PUNCH GEMS: " .. (punchgems and "`2ON" or "`4OFF"))
   return true
   end
 if cmd("/pos1") then
 player1x = math.floor(GetLocal().posX / 32)
 player1y = math.floor(GetLocal().posY / 32)
-ontext("Pos player 1 Saved")
+ontext("[ POSITION SAVED ] Player 1")
 greenbox(player1x, player1y)
 return true
 end
 if cmd("/pos2") then
 player2x = math.floor(GetLocal().posX / 32)
 player2y = math.floor(GetLocal().posY / 32)
-ontext("Pos player 2 Saved")
+ontext("[ POSITION SAVED ] Player 2")
 greenbox(player2x, player2y)
 return true
 end
 if cmd("/pos3") then
 player3x = math.floor(GetLocal().posX / 32)
 player3y = math.floor(GetLocal().posY / 32)
-ontext("Pos player 3 Saved")
+ontext("[ POSITION SAVED ] Player 3")
 greenbox(player3x, player3y)
 return true
 end
 if cmd("/pos4") then
 player4x = math.floor(GetLocal().posX / 32)
 player4y = math.floor(GetLocal().posY / 32)
-ontext("Pos player 4 Saved")
+ontext("[ POSITION SAVED ] Player 4")
 greenbox(player4x, player4y)
 return true
 end
 if cmd("/remove1") then
 player1x = nil
 player1y = nil
-ontext("Pos player 1 Removed")
+ontext("[ POSITION REMOVED ] Player 1")
 return true
 end
 if cmd("/remove2") then
 player2x = nil
 player2y = nil
-ontext("Pos player 2 Removed")
+ontext("[ POSITION REMOVED ] Player 2")
 return true
 end
 if cmd("/remove3") then
 player3x = nil
 player3y = nil
-ontext("Pos player 3 Removed")
+ontext("[ POSITION REMOVED ] Player 3")
 return true
 end
 if cmd("/remove4") then
 player4x = nil
 player4y = nil
-ontext("Pos player 4 Removed")
+ontext("[ POSITION REMOVED ] Player 4")
 return true
 end
 if cmd("/removeweather") or cmd("/weather remove") or cmd("/weather reset") then
@@ -3211,7 +4334,7 @@ if string.match(input, "^/weather (%d+)$") then
     local id = tonumber(string.match(input, "^/weather (%d+)$"))
     if id and id >= 1 and id <= 40 then
         savedWeather = id
-        pref:set("saved_weather", savedWeather)
+        prefSetSafe("saved_weather", savedWeather)
         pref:save()
         applySavedVisualWeather()
         log("Weather changed to ID: " .. id)
@@ -3222,11 +4345,11 @@ if string.match(input, "^/weather (%d+)$") then
 end
 if cmd("/blink") then
     checklist.blinkMode = not checklist.blinkMode
-    pref:set("checklist_blinkMode", checklist.blinkMode)
+    prefSetSafe("checklist_blinkMode", checklist.blinkMode)
     pref:save()
     applyChecklistBlink()
-    ontext("`2Blinking Skin: " .. (blinking and "`2ON" or "`4OFF"))
-    log("`2Blinking Skin: " .. (blinking and "`2ON" or "`4OFF"))
+    ontext("`2BLINKING SKIN: " .. (blinking and "`2ON" or "`4OFF"))
+    log("`2BLINKING SKIN: " .. (blinking and "`2ON" or "`4OFF"))
     return true
 end
     if string.match(input, "/bet (%d+)") then
@@ -3257,10 +4380,10 @@ if str:find("/calc ", 1, true) then
                 " `2= `w" .. tostring(result)
             )
         else
-            ontext("`4Invalid calculation!")
+            ontext("`4[ CALCULATOR ERROR ] Invalid expression.")
         end
     else
-        ontext("`4Usage: /calc 10+20+30")
+        ontext("`4[ USAGE ] /calc 10+20+30")
     end
     return true
 end
@@ -3269,15 +4392,30 @@ take()
 return true
 end
 if cmd("/dt") then
-droptax()
-return true
+    runAbcdDropTask("DT", function() droptax() end)
+    return true
 end
 -- Radar feature removed.
-    if cmd("/w1") then execute_payout(1); return true end
-    if cmd("/w2") then execute_payout(2); return true end
-    if cmd("/w3") then execute_payout(3); return true end
-    if cmd("/w4") then execute_payout(4); return true end
-    if cmd("/gd") then execute_payout(5); return true end
+    if cmd("/w1") then
+        runAbcdDropTask("w1", function() execute_payout(1) end)
+        return true
+    end
+    if cmd("/w2") then
+        runAbcdDropTask("w2", function() execute_payout(2) end)
+        return true
+    end
+    if cmd("/w3") then
+        runAbcdDropTask("w3", function() execute_payout(3) end)
+        return true
+    end
+    if cmd("/w4") then
+        runAbcdDropTask("w4", function() execute_payout(4) end)
+        return true
+    end
+    if cmd("/gd") then
+        runAbcdDropTask("gd", function() execute_payout(5) end)
+        return true
+    end
 if string.match(input, "/drop (%d+) (%d+)") then
 local id = string.match(input, "/drop (%d+)")
 local amount = string.match(input, "/drop "..id.." (%d+)")
@@ -3298,40 +4436,31 @@ end
 if string.match(input, "^/split%s+(%d+)$") then
     local pct = tonumber(string.match(input, "^/split%s+(%d+)$"))
     pct = math.max(0, math.min(100, pct))
-    local wl = inv(242) or 0
-    local dl = inv(1796) or 0
-    local bgl = inv(7188) or 0
-    local total_wl = wl + (dl * 100) + (bgl * 10000)
-    local target = math.floor(total_wl * pct / 100)
-    if target <= 0 then
-        ontext("`4Nothing to drop.")
-        return true
-    end
-    local b_drop = math.min(math.floor(target / 10000), bgl)
-    local rem = target - (b_drop * 10000)
-    local d_drop = math.min(math.floor(rem / 100), dl)
-    rem = rem - (d_drop * 100)
-    local w_drop = math.min(rem, wl)
-    local actual = (b_drop * 10000) + (d_drop * 100) + w_drop
-    if actual <= 0 then
-        ontext("`4Tidak ada item yang dapat di-drop.")
-        return true
-    end
-    if b_drop > 0 then
-        autodrop(7188, b_drop)
-    end
-    if d_drop > 0 then
-        autodrop(1796, d_drop)
-    end
-    if w_drop > 0 then
-        autodrop(242, w_drop)
-    end
-    ontext(
-        "`2Dropped: "
-        .. "`9" .. b_drop .. " BGL  "
-        .. "`9" .. d_drop .. " DL  "
-        .. "`9" .. w_drop .. " WL"
-    )
+    runAbcdDropTask("SPLIT", function()
+        local wl = inv(242) or 0
+        local dl = inv(1796) or 0
+        local bgl = inv(7188) or 0
+        local total_wl = wl + (dl * 100) + (bgl * 10000)
+        local target = math.floor(total_wl * pct / 100)
+        if target <= 0 then
+            ontext("`4[ DROP ABORTED ] Nothing to drop.")
+            return
+        end
+        local b_drop = math.min(math.floor(target / 10000), bgl)
+        local rem = target - (b_drop * 10000)
+        local d_drop = math.min(math.floor(rem / 100), dl)
+        rem = rem - (d_drop * 100)
+        local w_drop = math.min(rem, wl)
+        local actual = (b_drop * 10000) + (d_drop * 100) + w_drop
+        if actual <= 0 then
+            ontext("`4[ DROP ABORTED ] No items are available to drop.")
+            return
+        end
+        if b_drop > 0 then autodrop(7188, b_drop, true) end
+        if d_drop > 0 then autodrop(1796, d_drop, true) end
+        if w_drop > 0 then autodrop(242, w_drop, true) end
+        ontext("`2[ DROP COMPLETE ] `9" .. b_drop .. " BGL  `9" .. d_drop .. " DL  `9" .. w_drop .. " WL")
+    end)
     return true
 end
 return false
@@ -3385,6 +4514,60 @@ function var(var)
     end
     var.v1 = tostring(var.v1 or "")
 
+    if var.v1 == "OnConsoleMessage" and type(var.v2) == "string" then
+        local nativeText = var.v2:lower()
+        local isLockNotice = nativeText:find("world lock", 1, true)
+            or nativeText:find("diamond lock", 1, true)
+            or nativeText:find("blue gem lock", 1, true)
+            or nativeText:find("world locks", 1, true)
+            or nativeText:find("diamond locks", 1, true)
+            or nativeText:find("blue gem locks", 1, true)
+        local isCollectOrDrop = nativeText:find("collect", 1, true)
+            or nativeText:find("pick up", 1, true)
+            or nativeText:find("dropped", 1, true)
+            or nativeText:find("drop", 1, true)
+        if isLockNotice and isCollectOrDrop then
+            return true
+        end
+    end
+
+    if var.v1 == "OnDialogRequest" and type(var.v2) == "string" then
+        local d = var.v2
+        if d:find("drop", 1, true) and (
+            d:find("242", 1, true)
+            or d:find("1796", 1, true)
+            or d:find("7188", 1, true)
+            or d:find("4604", 1, true)
+        ) then
+            return true
+        end
+    end
+
+    -- Replace the OnSpawn name field. Keep the spin number suffix visible.
+    if var.v1 == "OnSpawn" and type(var.v2) == "string" then
+        local spawnNetId = tonumber(var.v2:match("|netID|(%-?%d+)|") or var.v2:match("|netid|(%-?%d+)|"))
+        var.v2 = var.v2:gsub("(|name|)(.-)(|)", function(prefix, playerName, suffix)
+            local clean = getCleanName(playerName)
+            if spawnNetId and clean ~= "" and clean ~= "[ HIDDEN ]"
+                and clean ~= "[`#HIDDEN`w]" and clean ~= "[#HIDDENw]" then
+                -- Keep the first real name by NetID; never overwrite it with a rendered label.
+                abcdOriginalNamesByNetId[spawnNetId] = abcdOriginalNamesByNetId[spawnNetId] or clean
+            elseif spawnNetId and abcdOriginalNamesByNetId[spawnNetId] then
+                clean = abcdOriginalNamesByNetId[spawnNetId]
+            end
+            local key = clean:gsub("`.", ""):lower():match("^%s*(.-)%s*$") or clean:lower()
+            if abcdHideAllNames or abcdHiddenNames[key] then
+                local spin = spinNumbersByName and spinNumbersByName[key]
+                local numberText = ""
+                if spin and spin.number then
+                    numberText = " `#[ " .. tostring(spin.color or "`b") .. tostring(spin.number) .. "`# ]"
+                end
+                return prefix .. "[`#HIDDEN`w]" .. numberText .. suffix
+            end
+            return prefix .. playerName .. suffix
+        end, 1)
+    end
+
     -- Do not globally discard incoming variants during connection/loading.
     -- World-dependent actions below must check checkworld() at the point of use.
         if auto_accept_hide_ticks > 0
@@ -3401,22 +4584,10 @@ function var(var)
         SendPacket(2, "action|dialog_return\ndialog_name|popup\nnetID|" .. my_netid .. "|\nbuttonClicked|acceptlock")
         SendPacket(2, "action|dialog_return\ndialog_name|acceptaccess")
         auto_accept_hide_ticks = 10
-        ontext("`2ACCESS GRANTED")
+        ontext("`2[ ACCESS GRANTED ]")
     end
 
 
-    -- Block native Drop dialogs for selected currency/item IDs (original behavior).
-    if var.v1 == "OnDialogRequest" and type(var.v2) == "string" then
-        local d = var.v2
-        if d:find("drop", 1, true) and (
-            d:find("242", 1, true)
-            or d:find("1796", 1, true)
-            or d:find("7188", 1, true)
-            or d:find("4604", 1, true)
-        ) then
-            return true
-        end
-    end
 
     -- Vending owned-count injection. Re-send the modified dialog once under a
     -- guard because some Growlauncher builds expose OnVariant payloads read-only.
@@ -3586,14 +4757,42 @@ function var(var)
 
     if var.v1 == "OnSpawn" then
         startSpinRestore()
+        if type(runThread) == "function" and type(Sleep) == "function" then
+            runThread(function()
+                for attempt = 1, 8 do
+                    Sleep(350)
+                    if checkworld() and refreshHiddenNameTags then
+                        pcall(refreshHiddenNameTags)
+                    end
+                end
+            end)
+        end
         applySavedVisualWeather()
     end
     if var.v1 == "OnConsoleMessage" then
         local consoleText = tostring(var.v2 or ""):lower()
+
+        -- Show the balance during the login/loading sequence. "Logging on" is
+        -- later than server discovery, so inventory values are more likely ready.
+        if consoleText:find("logging on", 1, true)
+            or consoleText:find("logged on", 1, true) then
+            pcall(showBalanceSystemLog)
+        end
+
         if consoleText:find("entering", 1, true)
             or consoleText:find("joined", 1, true)
             or consoleText:find("entered", 1, true) then
             startSpinRestore()
+            if type(runThread) == "function" and type(Sleep) == "function" then
+                runThread(function()
+                    for attempt = 1, 8 do
+                        Sleep(350)
+                        if checkworld() and refreshHiddenNameTags then
+                            pcall(refreshHiddenNameTags)
+                        end
+                    end
+                end)
+            end
             applySavedVisualWeather()
         end
     end
@@ -3692,59 +4891,12 @@ if var.v1 == "OnDialogRequest"
     end
 end
 
-if Config and Config.autoConvert then
-    local payload = type(var.v2) == "string" and var.v2 or ""
-    if payload:find("Wow, that's fast delivery.", 1, true) then
-        Config.autoConvertStep = 1
-        return true
-    end
-    if var.v1 == "OnDialogRequest"
-    and payload:find("Telephone", 1, true) then
-        local x = payload:match("tilex|(%d+)")
-        local y = payload:match("tiley|(%d+)")
-        if x then Config.autoConvertX = tonumber(x) end
-        if y then Config.autoConvertY = tonumber(y) end
-        local tx = tonumber(Config.autoConvertX)
-        local ty = tonumber(Config.autoConvertY)
-        if tx and ty then
-            if Config.autoConvertStep == 1 then
-                SendPacket(2,
-                    "action|dialog_return\n" ..
-                    "dialog_name|phonecall\n" ..
-                    "tilex|" .. tx .. "\n" ..
-                    "tiley|" .. ty .. "\n" ..
-                    "num|53785\n" ..
-                    "buttonClicked|chc5"
-                )
-                Config.autoConvertStep = 2
-            elseif Config.autoConvertStep == 2 then
-                SendPacket(2,
-                    "action|dialog_return\n" ..
-                    "dialog_name|phonecall\n" ..
-                    "tilex|" .. tx .. "\n" ..
-                    "tiley|" .. ty .. "\n" ..
-                    "num|-34\n" ..
-                    "buttonClicked|chc0"
-                )
-                Config.autoConvertStep = 1
-            end
-        end
-        return true
-    end
-end
-    if var.v1 == "OnConsoleMessage" then
-        local msg = tostring(var.v2 or "")
-        if msg:match("Collected `w(%d+) World Lock``") then
-            wear(242)
-            return true
-        end
-    end
    if var.v1 == "OnConsoleMessage" and tostring(var.v2 or ""):find("list of valid", 1, true) then
 log("`4Gada Command Begitu Njing")
 return true
 end
    if var.v1 == "OnConsoleMessage" and tostring(var.v2 or ""):find("World Locked", 1, true) then
-log("\n`#Balance\n`9World Locks : `2"..inv(242).."\n`1Diamond Locks : `2"..inv(1796).."\n`eBlue Gem Locks : `2"..inv(7188).."\n`9Gems : `2"..getGems().."`0")
+showBalanceSystemLog()
 return true
 end
    if var.v1 == "OnConsoleMessage" and tostring(var.v2 or ""):find("powerhelp", 1, true) then
@@ -3752,11 +4904,11 @@ log("`4/proxy For menu")
 return true
 end
    if var.v1 == "OnConsoleMessage" and tostring(var.v2 or ""):find("World Locked", 1, true) then
-log("\n`#Balance\n`9World Locks : `2"..inv(242).."\n`1Diamond Locks : `2"..inv(1796).."\n`eBlue Gem Locks : `2"..inv(7188).."\n`9Gems : `2"..getGems().."`0")
+showBalanceSystemLog()
 return true
 end
    if var.v1 == "OnConsoleMessage" and tostring(var.v2 or ""):find("Where would", 1, true) then
-log("\n`#Balance\n`9World Locks : `2"..inv(242).."\n`1Diamond Locks : `2"..inv(1796).."\n`eBlue Gem Locks : `2"..inv(7188).."\n`9Gems : `2"..getGems().."`0")
+showBalanceSystemLog()
 return true
 end
 if var.v1 == "OnTalkBubble" and var.v3 and checkworld() then
@@ -3773,21 +4925,31 @@ if var.v1 == "OnTalkBubble" and var.v3 and checkworld() then
             var.v3 = "`7[`4FAKE``] " .. fakeChat
         elseif num then
             spinNumberColor = msg:match("got.-(`.)%d+") or "`b"
-            local playerName = spinNameOriginals[uidplayer] or getPlayerName(uidplayer)
+            -- Resolve the player's real name from the NetID cache first.
+            -- GetPlayerList/GetLocal may already contain the rendered [HIDDEN] name.
+            local playerName = abcdOriginalNamesByNetId[tonumber(uidplayer)]
+                or spinNameOriginals[uidplayer]
+                or getPlayerName(uidplayer)
             if playerName and playerName ~= "" then
-                if spinNameOriginals[uidplayer] == nil then
-                    spinNameOriginals[uidplayer] = playerName:gsub("%s+`7%[.*%]$", "")
+                playerName = getCleanName(playerName)
+                if playerName ~= "[ HIDDEN ]"
+                    and playerName ~= "[`#HIDDEN`w]"
+                    and playerName ~= "[#HIDDENw]" then
+                    spinNameOriginals[uidplayer] = playerName
+                    abcdOriginalNamesByNetId[tonumber(uidplayer)] = playerName
+                    local spinKey = normalizeSpinName(playerName)
+                    -- Always replace the cached value with the newest wheel result,
+                    -- even while the visible nametag is hidden.
+                    spinNumbersByName[spinKey] = {
+                        baseName = playerName,
+                        number = tostring(num),
+                        color = spinNumberColor
+                    }
+                    local nameWithSpin = buildPlayerDisplayName(
+                        playerName, tostring(num), spinNumberColor, uidplayer
+                    )
+                    sendSpinNameOnce(nameWithSpin, uidplayer)
                 end
-                playerName = spinNameOriginals[uidplayer]
-                spinNumbersByName[normalizeSpinName(playerName)] = {
-                    baseName = getCleanName(playerName),
-                    number = tostring(num),
-                    color = spinNumberColor
-                }
-                local nameWithSpin = buildPlayerDisplayName(
-                    playerName, tostring(num), spinNumberColor, uidplayer
-                )
-                sendSpinNameOnce(nameWithSpin, uidplayer)
             end
             if Config.gameMode == "number_only" or Config.gameMode == "number" then
                 var.v3 = "`w[ `2REAL`w ] " .. spinNumberColor .. tostring(num)
@@ -4004,7 +5166,7 @@ if autocrime then
     }
     local function logCrimeItem(itemID)
         local itemName = crimeItemNames[tonumber(itemID)] or "Unknown Item"
-        ontext("`2[Crime] `wMenggunakan: `9" .. itemName)
+        ontext("`2[Crime] `wUsing: `9" .. itemName)
     end
     if var.v1 == "OnDialogRequest" and type(var.v2) == "string" then
         local dialog = var.v2
@@ -4214,15 +5376,6 @@ if autocrime then
         return true
     end
 end
-    if relogPending and (var.v1 == "OnConsoleMessage" or var.v1 == "OnSpawn") then
-        local world = (type(GetWorldName) == "function" and GetWorldName()) or ""
-        if not world or world == "" or world == "EXIT" then
-            if type(relogWorld) == "string" and relogWorld ~= "" then
-                SendPacket(3, "action|join_request\nname|" .. relogWorld .. "\ninvitedWorld|0")
-            end
-            relogPending = false
-        end
-    end
         if var.v1 == "OnTalkBubble" and var.v3 then
         if tostring(var.v3):find("You need to be", 1, true) then
             return true
@@ -4254,6 +5407,90 @@ end
 
     return false
 end
+-- Centralized lock collection notifications. The object UID cache prevents
+-- duplicate Logs/OnTalk/OnText when Punch Collect and packet-11 share a path.
+lockCollectNoticeCache = lockCollectNoticeCache or {}
+lockCollectPending = lockCollectPending or {}
+
+local function getLockInventoryCount(itemID)
+    if type(inv) == "function" then
+        local ok, count = pcall(inv, tonumber(itemID))
+        if ok then return tonumber(count) or 0 end
+    end
+    if type(growtopia) == "table" and type(growtopia.checkInventory) == "function" then
+        local ok, count = pcall(growtopia.checkInventory, tonumber(itemID))
+        if ok then return tonumber(count) or 0 end
+    end
+    return nil
+end
+
+function notifyCollectedLock(itemID, amount, objectUID)
+    itemID = tonumber(itemID)
+    amount = math.max(1, tonumber(amount) or 1)
+    local lockNames = {
+        [242] = {name = "World Locks", color = "`9"},
+        [1796] = {name = "Diamond Locks", color = "`1"},
+        [7188] = {name = "Blue Gem Locks", color = "`e"}
+    }
+    local info = lockNames[itemID]
+    if not info then return false end
+
+    local message = "`2Collected " .. info.color .. "+" .. tostring(amount)
+        .. " " .. info.name
+    if type(log) == "function" then pcall(log, message)
+    elseif type(LogToConsole) == "function" then pcall(LogToConsole, message) end
+    if type(ontext) == "function" then pcall(ontext, message) end
+    if type(ontalk) == "function" then pcall(ontalk, message) end
+    return true
+end
+
+-- A collect request is only a request, not proof of collection.
+-- Confirm by observing the lock count actually increase in the backpack.
+function confirmLockCollected(itemID, expectedAmount, objectUID)
+    itemID = tonumber(itemID)
+    if itemID ~= 242 and itemID ~= 1796 and itemID ~= 7188 then return false end
+
+    local before = getLockInventoryCount(itemID)
+    if before == nil then return false end
+
+    -- One pending inventory watcher per lock type. If several objects are
+    -- collected together, the observed inventory delta is aggregated once.
+    local key = tostring(itemID)
+    if lockCollectPending[key] then return false end
+    lockCollectPending[key] = true
+
+    if type(runThread) ~= "function" or type(Sleep) ~= "function" then
+        lockCollectPending[key] = nil
+        return false
+    end
+
+    runThread(function()
+        local confirmedAmount = 0
+        for attempt = 1, 15 do
+            Sleep(100)
+            if not checkworld() then break end
+            local current = getLockInventoryCount(itemID)
+            if current and current > before then
+                confirmedAmount = current - before
+                break
+            end
+        end
+
+        lockCollectPending[key] = nil
+        if confirmedAmount > 0 and checkworld() then
+            local now = (type(os) == "table" and type(os.clock) == "function")
+                and os.clock() or 0
+            local last = lockCollectNoticeCache[key]
+            if last == nil or now == 0 or (now - last) >= 1.5 then
+                lockCollectNoticeCache[key] = now
+                notifyCollectedLock(itemID, confirmedAmount, objectUID)
+            end
+
+        end
+    end)
+    return true
+end
+
 function raw(a)
 if type(a) ~= "table" then
     return false
@@ -4261,20 +5498,112 @@ end
 if not checkworld() then
     return false
 end
+-- Block every outgoing collect packet (type 11) while /nocollect is ON.
+-- Notify the player whenever a collect attempt is blocked.
+if a.type == 11 and abcdNoCollect then
+    local blockedMessage = "`4Collect Disable"
+    if type(ontext) == "function" then
+        pcall(ontext, blockedMessage)
+    end
+    if type(log) == "function" then
+        pcall(log, blockedMessage)
+    elseif type(LogToConsole) == "function" then
+        pcall(LogToConsole, blockedMessage)
+    end
+    return true
+end
         if auto_accept_hide_ticks > 0 then auto_accept_hide_ticks = auto_accept_hide_ticks - 1 end
 if a.type == 11 and checkworld() then
     local objects = GetObjectListSafe()
     if type(objects) == "table" then
         for _, obj in pairs(objects) do
-            if type(obj) == "table" and obj.id == a.value then
-                if tonumber(obj.itemid) == 112 then
-                    local pickedAmount = tonumber(obj.amount) or 1
-                    cg = (tonumber(cg) or 0) + pickedAmount
+            if type(obj) == "table"
+                and tonumber(obj.id or obj.uid or obj.object_id) == tonumber(a.value) then
+                local collectedItemID = tonumber(obj.itemid or obj.itemID or obj.id_item)
+                local collectedAmount = math.max(1, tonumber(obj.amount or obj.count) or 1)
+                if collectedItemID == 112 then
+                    cg = (tonumber(cg) or 0) + collectedAmount
                     if show_gems_collected then
-                        collectedCounterGems = (tonumber(collectedCounterGems) or 0) + pickedAmount
+                        collectedCounterGems = (tonumber(collectedCounterGems) or 0) + collectedAmount
                     end
+                elseif collectedItemID == 242 or collectedItemID == 1796 or collectedItemID == 7188 then
+                    confirmLockCollected(collectedItemID, collectedAmount,
+                        obj.uid or obj.object_id or obj.id or a.value)
                 end
                 break
+            end
+        end
+    end
+end
+-- PUNCH COLLECT: trigger only on the actual punch action, not movement/path packets.
+-- Packet type 0 is also used for movement, so it must never trigger collection.
+if a.type == 3 and tonumber(a.value) == 18 and punch_collect_enabled
+    and not abcdNoCollect and not punchCollectBusy and checkworld() then
+    local punchX, punchY = tonumber(a.px), tonumber(a.py)
+    if punchX and punchY then
+        local objects = GetObjectListSafe()
+        if type(objects) == "table" then
+            local targets = {}
+            for _, obj in pairs(objects) do
+                if type(obj) == "table" then
+                    -- GetObjectList commonly exposes floating-object positions
+                    -- as x/y (pixel coordinates); support alternate struct names too.
+                    local objectId = tonumber(obj.id or obj.uid or obj.object_id)
+                    local objectX = tonumber(obj.x or obj.posX
+                        or (obj.pos and (obj.pos.x or obj.pos.posX)))
+                    local objectY = tonumber(obj.y or obj.posY
+                        or (obj.pos and (obj.pos.y or obj.pos.posY)))
+
+                    if objectId and objectX and objectY then
+                        -- a.px/a.py are the punched tile coordinates.
+                        -- Collect only objects whose pixel position falls inside
+                        -- that exact 32x32 tile, not nearby/adjacent tiles.
+                        local left = punchX * 32
+                        local top = punchY * 32
+                        local right = left + 32
+                        local bottom = top + 32
+
+                        local samePunchedTile =
+                            objectX >= left and objectX < right
+                            and objectY >= top and objectY < bottom
+
+                        if samePunchedTile then
+                            targets[#targets + 1] = {
+                                id = objectId, x = objectX, y = objectY,
+                                itemID = tonumber(obj.itemid or obj.itemID or obj.id_item or obj.itemId),
+                                amount = math.max(1, tonumber(obj.amount or obj.count) or 1),
+                                uid = obj.uid or obj.object_id or obj.id
+                            }
+                        end
+                    end
+                end
+            end
+            if #targets > 0 then
+                punchCollectBusy = true
+                for _, target in ipairs(targets) do
+                    if not checkworld() or abcdNoCollect then break end
+                    local sendOK = false
+                    if type(SendPacketRaw) == "function" then
+                        sendOK = pcall(SendPacketRaw, false, {
+                            type = 11, value = target.id,
+                            px = punchX, py = punchY,
+                            x = target.x, y = target.y
+                        })
+                    end
+
+                    -- Update the Show Collected Gems counter from Punch Collect
+                    -- directly; SendPacketRaw does not always pass through raw().
+                    -- The outgoing collect packet is sent only for the selected
+                    -- object around the punched tile.
+                    if sendOK and tonumber(target.itemID) == 112
+                        and show_gems_collected then
+                        collectedCounterGems = (tonumber(collectedCounterGems) or 0)
+                            + math.max(1, tonumber(target.amount) or 1)
+                    elseif sendOK and (target.itemID == 242 or target.itemID == 1796 or target.itemID == 7188) then
+                        confirmLockCollected(target.itemID, target.amount, target.uid or target.id)
+                    end
+                end
+                punchCollectBusy = false
             end
         end
     end
@@ -4300,8 +5629,8 @@ takerighty = a.py
 greenbox(takerightx, takerighty)
 takerighton = false
 btk()
-log("`9Pos Take Right: `2DONE")
-ontalk("`9Pos Take Right: `2DONE")
+log("`9RIGHT TAKE POSITION: `2DONE")
+ontalk("`9RIGHT TAKE POSITION: `2DONE")
 end end
 if takelefton == true then
 if a.type == 3 and a.value == 18 then
@@ -4310,8 +5639,8 @@ takelefty = a.py
 greenbox(takeleftx, takelefty)
 takelefton = false
 btk()
-log("`9Pos Take Left: `2DONE")
-ontalk("`9Pos Take Left: `2DONE")
+log("`9LEFT TAKE POSITION: `2DONE")
+ontalk("`9LEFT TAKE POSITION: `2DONE")
 end end
 if player1loc == true then
 if a.type == 3 and a.value == 18 then
@@ -4320,8 +5649,8 @@ player1y = a.py
 greenbox(player1x, player1y)
 player1loc = false
 btk()
-log("`9Pos Player 1: `2DONE")
-ontalk("`9Pos Player 1: `2DONE")
+log("`9PLAYER 1 POSITION: `2DONE")
+ontalk("`9PLAYER 1 POSITION: `2DONE")
 end end
 if player2loc == true then
 if a.type == 3 and a.value == 18 then
@@ -4330,8 +5659,8 @@ player2y = a.py
 greenbox(player2x, player2y)
 player2loc = false
 btk()
-log("`9Pos Player 2: `2DONE")
-ontalk("`9Pos Player 2: `2DONE")
+log("`9PLAYER 2 POSITION: `2DONE")
+ontalk("`9PLAYER 2 POSITION: `2DONE")
 end end
 if player3loc == true then
 if a.type == 3 and a.value == 18 then
@@ -4340,8 +5669,8 @@ player3y = a.py
 greenbox(player3x, player3y)
 player3loc = false
 btk()
-log("`9Pos Player 3: `2DONE")
-ontalk("`9Pos Player 3: `2DONE")
+log("`9PLAYER 3 POSITION: `2DONE")
+ontalk("`9PLAYER 3 POSITION: `2DONE")
 end end
 if player4loc == true then
 if a.type == 3 and a.value == 18 then
@@ -4350,8 +5679,8 @@ player4y = a.py
 greenbox(player4x, player4y)
 player4loc = false
 btk()
-log("`9Pos Player 4: `2DONE")
-ontalk("`9Pos Player 4: `2DONE")
+log("`9PLAYER 4 POSITION: `2DONE")
+ontalk("`9PLAYER 4 POSITION: `2DONE")
 end end
 if gemsright1 == true then
 if a.type == 3 and a.value == 18 then
@@ -4368,8 +5697,8 @@ pos2 = {
 }
 }
 btk()
-log("`9Pos Gems Right 1: `2DONE")
-ontalk("`9Pos Gems Right 1: `2DONE")
+log("`9RIGHT GEM POSITION 1: `2DONE")
+ontalk("`9RIGHT GEM POSITION 1: `2DONE")
 end end
 if gemsright2 == true then
 if a.type == 3 and a.value == 18 then
@@ -4386,8 +5715,8 @@ pos2 = {
 }
 }
 btk()
-log("`9Pos Gems Right 2: `2DONE")
-ontalk("`9Pos Gems Right 2: `2DONE")
+log("`9RIGHT GEM POSITION 2: `2DONE")
+ontalk("`9RIGHT GEM POSITION 2: `2DONE")
 end end
 if gemsright3 == true then
 if a.type == 3 and a.value == 18 then
@@ -4404,8 +5733,8 @@ pos2 = {
 }
 }
 btk()
-log("`9Pos Gems Right 3: `2DONE")
-ontalk("`9Pos Gems Right 3: `2DONE")
+log("`9RIGHT GEM POSITION 3: `2DONE")
+ontalk("`9RIGHT GEM POSITION 3: `2DONE")
 end end
 if gemsright4 == true then
 if a.type == 3 and a.value == 18 then
@@ -4422,8 +5751,8 @@ pos2 = {
 }
 }
 btk()
-log("`9Pos Gems Right 4: `2DONE")
-ontalk("`9Pos Gems Right 4: `2DONE")
+log("`9RIGHT GEM POSITION 4: `2DONE")
+ontalk("`9RIGHT GEM POSITION 4: `2DONE")
 end end
 if gemsright5 == true then
 if a.type == 3 and a.value == 18 then
@@ -4440,8 +5769,8 @@ pos2 = {
 }
 }
 btk()
-log("`9Pos Gems Right 5: `2DONE")
-ontalk("`9Pos Gems Right 5: `2DONE")
+log("`9RIGHT GEM POSITION 5: `2DONE")
+ontalk("`9RIGHT GEM POSITION 5: `2DONE")
 end end
 if gemsright6 == true then
 if a.type == 3 and a.value == 18 then
@@ -4458,8 +5787,8 @@ pos2 = {
 }
 }
 btk()
-log("`9Pos Gems Right 6: `2DONE")
-ontalk("`9Pos Gems Right 6: `2DONE")
+log("`9RIGHT GEM POSITION 6: `2DONE")
+ontalk("`9RIGHT GEM POSITION 6: `2DONE")
 end end
 if gemsright7 == true then
 if a.type == 3 and a.value == 18 then
@@ -4476,8 +5805,8 @@ pos2 = {
 }
 }
 btk()
-log("`9Pos Gems Right 7: `2DONE")
-ontalk("`9Pos Gems Right 7: `2DONE")
+log("`9RIGHT GEM POSITION 7: `2DONE")
+ontalk("`9RIGHT GEM POSITION 7: `2DONE")
 end end
 if gemsright8 == true then
 if a.type == 3 and a.value == 18 then
@@ -4494,8 +5823,8 @@ pos2 = {
 }
 }
 btk()
-log("`9Pos Gems Right 8: `2DONE")
-ontalk("`9Pos Gems Right 8: `2DONE")
+log("`9RIGHT GEM POSITION 8: `2DONE")
+ontalk("`9RIGHT GEM POSITION 8: `2DONE")
 end end
 if gemsleft1 == true then
 if a.type == 3 and a.value == 18 then
@@ -4512,8 +5841,8 @@ pos2 = {
 }
 }
 btk()
-log("`9Pos Gems Left 1: `2DONE")
-ontalk("`9Pos Gems Left 1: `2DONE")
+log("`9LEFT GEM POSITION 1: `2DONE")
+ontalk("`9LEFT GEM POSITION 1: `2DONE")
 end end
 if gemsleft2 == true then
 if a.type == 3 and a.value == 18 then
@@ -4530,8 +5859,8 @@ pos2 = {
 }
 }
 btk()
-log("`9Pos Gems Left 2: `2DONE")
-ontalk("`9Pos Gems Left 2: `2DONE")
+log("`9LEFT GEM POSITION 2: `2DONE")
+ontalk("`9LEFT GEM POSITION 2: `2DONE")
 end end
 if gemsleft3 == true then
 if a.type == 3 and a.value == 18 then
@@ -4548,8 +5877,8 @@ pos2 = {
 }
 }
 btk()
-log("`9Pos Gems Left 3: `2DONE")
-ontalk("`9Pos Gems Left 3: `2DONE")
+log("`9LEFT GEM POSITION 3: `2DONE")
+ontalk("`9LEFT GEM POSITION 3: `2DONE")
 end end
 if gemsleft4 == true then
 if a.type == 3 and a.value == 18 then
@@ -4566,8 +5895,8 @@ pos2 = {
 }
 }
 btk()
-log("`9Pos Gems Left 4: `2DONE")
-ontalk("`9Pos Gems Left 4: `2DONE")
+log("`9LEFT GEM POSITION 4: `2DONE")
+ontalk("`9LEFT GEM POSITION 4: `2DONE")
 end end
 if gemsleft5 == true then
 if a.type == 3 and a.value == 18 then
@@ -4584,8 +5913,8 @@ pos2 = {
 }
 }
 btk()
-log("`9Pos Gems Left 5: `2DONE")
-ontalk("`9Pos Gems Left 5: `2DONE")
+log("`9LEFT GEM POSITION 5: `2DONE")
+ontalk("`9LEFT GEM POSITION 5: `2DONE")
 end end
 if gemsleft6 == true then
 if a.type == 3 and a.value == 18 then
@@ -4602,8 +5931,8 @@ pos2 = {
 }
 }
 btk()
-log("`9Pos Gems Left 6: `2DONE")
-ontalk("`9Pos Gems Left 6: `2DONE")
+log("`9LEFT GEM POSITION 6: `2DONE")
+ontalk("`9LEFT GEM POSITION 6: `2DONE")
 end end
 if gemsleft7 == true then
 if a.type == 3 and a.value == 18 then
@@ -4620,8 +5949,8 @@ pos2 = {
 }
 }
 btk()
-log("`9Pos Gems Left 7: `2DONE")
-ontalk("`9Pos Gems Left 7: `2DONE")
+log("`9LEFT GEM POSITION 7: `2DONE")
+ontalk("`9LEFT GEM POSITION 7: `2DONE")
 end end
 if gemsleft8 == true then
 if a.type == 3 and a.value == 18 then
@@ -4638,8 +5967,8 @@ pos2 = {
 }
 }
 btk()
-log("`9Pos Gems Left 8: `2DONE")
-ontalk("`9Pos Gems Left 8: `2DONE")
+log("`9LEFT GEM POSITION 8: `2DONE")
+ontalk("`9LEFT GEM POSITION 8: `2DONE")
 end end
 if backpos == true then
 if a.type == 3 and a.value == 18 then
@@ -4648,8 +5977,8 @@ backposy = a.py
 greenbox(backposx, backposy)
 backpos = false
 btk()
-log("`9Back Position `2DONE")
-ontalk("`9Back Position `2DONE")
+log("`9RETURN POSITION `2DONE")
+ontalk("`9RETURN POSITION `2DONE")
 end end
 if checktile then
 if a.type == 3 then
@@ -4662,14 +5991,32 @@ end
 function OnGamePacket(game)
     if not checkworld() then return false end
     if visual_gems_mode and type(game) == "table"
-        and game.type == 14 and game.value == 112 then
-        local tx = math.floor((game.x or 0) / 32)
-        local ty = math.floor((game.y or 0) / 32)
-        triggerParticleAt(tx, ty, 150)
+        and tonumber(game.type) == 14
+        and tonumber(game.value or game.itemid or game.itemID) == 112 then
+        local gx = tonumber(game.x or game.posX)
+        local gy = tonumber(game.y or game.posY)
+        if gx and gy then
+            -- Use the same tile rounding as the floating-object scanner.
+            local tx = math.floor((gx + 8) / 32)
+            local ty = math.floor((gy + 8) / 32)
+            triggerParticleAt(tx, ty, 150)
+        end
     end
     return false
 end
 function OnValue(packetType, name, value)
+    if name == "cheat_antilag" or name == "antilag" or name == "Antilag" then
+        local enabled = normalizePrefBool(value, false)
+        antilag = enabled
+        if saveAntiLagPref(enabled) then
+            log("`2[Antilag] Preference tersimpan: " .. (enabled and "ON" or "OFF"))
+            ontext("`2Antilag " .. (enabled and "ON" or "OFF") .. " - saved")
+        else
+            log("`4[Antilag] Preference gagal disimpan.")
+            ontext("`4[ ANTILAG ERROR ] Failed to save settings.")
+        end
+        return true
+    end
 -- JSON UI buttons are delivered through onValue, not necessarily onSendPacket.
 -- Handle GrowScan aliases before the world-state guard so the dialog can open
 -- and show an empty result safely when no world is loaded.
@@ -4690,119 +6037,219 @@ if name == "growscan_open" then
     if not ok then log("`4[GrowScan] Main dialog error: " .. tostring(err)) end
     return true
 end
-if not checkworld() then return false end
+
+-- CSN CENTER: World 1 uses the same save/teleport flow as World 2.
+if name == "save_world" then
+    local destination = tostring(value or ""):gsub("^%s*(.-)%s*$", "%1")
+    local worldName = parseWarpDestination(destination)
+    if worldName then
+        saveworldsaved = destination
+        local ok, err = pcall(function()
+            prefSetSafe("save_world", saveworldsaved)
+            pref:save()
+        end)
+        if ok then
+            ontext("`2[ WORLD 1 SAVED ] `w" .. saveworldsaved)
+            log("`2[World 1] Saved: " .. saveworldsaved)
+        else
+            log("`4[World 1] Save failed: " .. tostring(err))
+        end
+    else
+        ontext("`4[ INVALID FORMAT ] Use world|doorID, example: projectkou|23.")
+    end
+    return true
+end
+if name == "wptosave" then
+    warpDestination(saveworldsaved, "World 1")
+    return true
+end
+
+-- CSN CENTER: persistent second world destination.
+if name == "save_world_2" then
+    local destination = tostring(value or ""):gsub("^%s*(.-)%s*$", "%1")
+    local worldName = parseWarpDestination(destination)
+    if worldName then
+        savedWorld2 = destination
+        local ok, err = pcall(function()
+            prefSetSafe("saved_world_2", savedWorld2)
+            pref:save()
+        end)
+        if ok then
+            ontext("`2[ WORLD 2 SAVED ] `w" .. savedWorld2)
+            log("`2[World 2] Saved: " .. savedWorld2)
+        else
+            log("`4[World 2] Save failed: " .. tostring(err))
+        end
+    else
+        ontext("`4[ INVALID FORMAT ] Use world|doorID, example: projectkou|23.")
+    end
+    return true
+end
+if name == "warp_world_2" then
+    warpDestination(savedWorld2, "World 2")
+    return true
+end
+
+-- UI value changes are allowed outside a world. World-dependent actions
+-- must validate checkworld()/player/object data inside their own handlers.
 if name == "checkcollectedgems" then
-SendPacket(2,"action|input\n|text|Collected `#+"..cg.." `7Gems")
-log("`9Gems `7Lu `#"..cg.."`7 y")
-cg = 0
-return false
+    ontext("`2[ GEM REPORT ] `wSending your collected gem total...")
+    SendPacket(2, "action|input\n|text|Collected `#+" .. tostring(cg) .. " `7Gems")
+    log("`2[ GEM REPORT ] `wCollected `#" .. tostring(cg) .. " `7Gems")
+    cg = 0
+    return true
 end
+
 if name == "btkbutton" then
-btk()
-kou()
+    ontext("`2[ BTK ] `wStarting BTK action...")
+    btk()
+    kou()
+    return true
 end
+
 if name == "takebet" then
-take()
+    ontext("`2[ BET ] `wProcessing bet collection...")
+    take()
+    return true
 end
+
 if name == "droptax" then
-droptax()
+    ontext("`e[ TAX DROP ] `wStarting tax drop...")
+    runAbcdDropTask("DT", function() droptax() end)
+    return true
 end
+
 if name == "win1" then
-execute_payout(1)
-return true
+    ontext("`2[ PAYOUT 1 ] `wProcessing payout...")
+    runAbcdDropTask("win1", function() execute_payout(1) end)
+    return true
 end
 if name == "win2" then
-execute_payout(2)
-return true
+    ontext("`2[ PAYOUT 2 ] `wProcessing payout...")
+    runAbcdDropTask("win2", function() execute_payout(2) end)
+    return true
 end
 if name == "win3" then
-execute_payout(3)
-return true
+    ontext("`2[ PAYOUT 3 ] `wProcessing payout...")
+    runAbcdDropTask("win3", function() execute_payout(3) end)
+    return true
 end
 if name == "win4" then
-execute_payout(4)
-return true
+    ontext("`2[ PAYOUT 4 ] `wProcessing payout...")
+    runAbcdDropTask("win4", function() execute_payout(4) end)
+    return true
 end
 if name == "droppayout" then
-execute_payout(5)
-return true
+    ontext("`2[ PAYOUT ] `wProcessing payout drop...")
+    runAbcdDropTask("droppayout", function() execute_payout(5) end)
+    return true
 end
+
 if name == "takingblock" then
-takeblock()
-log("Block has been Taked")
-ontext("Block has been taked")
+    ontext("`2[ BLOCK COLLECT ] `wCollecting nearby blocks...")
+    takeblock()
+    log("`2[ BLOCK COLLECT ] `wBlock collection action triggered.")
+    return true
 end
+
 if name == "checkgemss" then
-checkgems()
-ontext("Gems checking is launching")
+    checkgems()
+    return true
 end
+
 if name == "game_mode" then
-if value == 0 then
-Config.gameMode = "number_only"
-spin_mode = "NUMBERONLY"
-    elseif value == 1 then
-        Config.gameMode = "number"
-        spin_mode = "FAST WHEEL"
-    elseif value == 2 then
-        Config.gameMode = "reme"
-        spin_mode = "REME"
-    elseif value == 3 then
-        Config.gameMode = "leme"
-        spin_mode = "LEME"
-    elseif value == 4 then
-        Config.gameMode = "lewa"
-        spin_mode = "LEWA"
+    local selectedMode = tonumber(value)
+    if not selectedMode then
+        selectedMode = tonumber(tostring(value):match("(%d+)"))
     end
-    pref:set("game_mode", value)
-    pref:save()
-    log("Game Mode: " .. tostring(spin_mode))
+    if not selectedMode or selectedMode < 0 or selectedMode > 4 then
+        log("`4[Game Mode] Invalid selection: " .. tostring(value))
+        return true
+    end
+
+    selectedMode = math.floor(selectedMode)
+    savedGameMode = selectedMode
+    Config.gameMode = gameModeNames[selectedMode + 1]
+    spin_mode = savedSpinModes[selectedMode + 1]
+
+    local saved = prefSetSafe("game_mode", selectedMode)
+    if saved then
+        log("`2Game Mode: " .. tostring(spin_mode) .. " (saved)")
+        ontext("`2Game Mode: `w" .. tostring(spin_mode))
+    else
+        log("`4[Game Mode] Failed to save selection.")
+        ontext("`4[Game Mode] Failed to save selection.")
+    end
+    return true
 end
-        if name == "save_world" then
-        saveworldsaved = tostring(value)
-pref:set("save_world", saveworldsaved)
-pref:save()
-    end
-    if name == "wptosave" then
-growtopia.warpTo(""..saveworldsaved.."")
-    end
-    if name == "Growz V2" then
-    growz_enabled = value
-        pref:set("growz_enabled", growz_enabled)
-        pref:save()
-    end
+if name == "Growz V2" then
+    growz_enabled = normalizePrefBool(value, false)
+    prefSetSafe("growz_enabled", growz_enabled)
+    pref:save()
+    toggleNotice("Growz V2", growz_enabled)
+    return true
+end
         if name == "speed_growz" then
-        speed_growz = value
-        pref:set("speed_growz", value)
-        pref:save()
-    end
-    if name == "cheat_antilag" then
-    antilag = value
-    pref:set("antilag", value)
-        pref:save()
+        local newSpeed = tonumber(value)
+        if newSpeed == nil then return true end
+        speed_growz = math.max(0, math.min(8, newSpeed))
+        prefSetSafe("speed_growz", speed_growz)
+        log("`9GROWZ SPEED`w: `2" .. tostring(speed_growz))
+        if type(ontext) == "function" then
+            ontext("`9GROWZ SPEED`w: `2" .. tostring(speed_growz))
         end
+        return true
+    end
+
+            if name == "no_collect_toggle" or name == "No Collect" then
+    abcdNoCollect = normalizePrefBool(value, false)
+    local status = abcdNoCollect and "ON" or "OFF"
+    log("`2[No Collect] " .. status)
+    if type(ontext) == "function" then ontext("`2NO COLLECT: " .. status) end
+    return true
+end
+            if name == "punch_collect_toggle" then
+    punch_collect_enabled = normalizePrefBool(value, false)
+
+    -- Keep Show Collected Gems as an independent toggle.
+    -- When both features are ON, Punch Collect's type-11 pickups pass through
+    -- the same existing type-11 gem counter/text handling as manual pickups.
+    local status = punch_collect_enabled and "ON" or "OFF"
+    log("`2[Punch Collect] " .. status)
+    if type(ontext) == "function" then
+        ontext("`2PUNCH COLLECT: " .. status)
+    end
+    return true
+end
             if name == "Fast Take" then
-    fasttake = value
-    pref:set("fasttake", value)
-        pref:save()
+    fasttake = normalizePrefBool(value, false)
+    prefSetSafe("fasttake", fasttake)
+    pref:save()
+    toggleNotice("Fast Take", fasttake)
+    return true
         end
         if name == "config_cheat_noparticle" then
-        noparticle = value
-        pref:set("noparticle", value)
+        noparticle = normalizePrefBool(value, false)
+        prefSetSafe("noparticle", noparticle)
         pref:save()
+        toggleNotice("No Particle", noparticle)
+        return true
         end
         if name == "cheat_config_fastdrop_active" then
-        fastdrop = value
-        pref:set("fastdrop", value)
+        fastdrop = normalizePrefBool(value, false)
+        prefSetSafe("fastdrop", fastdrop)
         pref:save()
+        toggleNotice("Fast Drop", fastdrop)
+        return true
         end
     if name == "selected_item" then
         local selectedItemID = findItemID(value)
         if selectedItemID then
-            log("`2[ID FINDER] Item ditemukan")
+            log("`2[ID FINDER] [ ITEM FOUND ]")
             log("`wName: `9" .. tostring(value))
             log("`wID: `9" .. tostring(selectedItemID))
             ontext("ID: " .. tostring(selectedItemID))
-            ontalk("`2Item ditemukan")
+            ontalk("`2[ ITEM FOUND ]")
             ontalk("`wName: `9" .. tostring(value))
             ontalk("`wID: `9" .. tostring(selectedItemID))
             if growtopia.checkInventory(selectedItemID) then
@@ -4811,25 +6258,27 @@ growtopia.warpTo(""..saveworldsaved.."")
                 log("`4Status: Item tidak ada di inventory")
             end
         else
-            log("`4[ID FINDER] ID item tidak ditemukan")
+            log("`4[ID FINDER] [ ITEM NOT FOUND ] Item ID could not be resolved.")
             log("`wName: `9" .. tostring(value))
-            ontext("ID item tidak ditemukan")
-            ontalk("`4ID item tidak ditemukan")
+            ontext("[ ITEM NOT FOUND ] Item ID could not be resolved.")
+            ontalk("`4[ ITEM NOT FOUND ] Item ID could not be resolved.")
         end
         return true
     end
         if name == "scan_gems1x" then
         ScanGemsParticle()
+        return true
 end
     if name == "scan_gems_repeat" then
-        local valueText = tostring(value):lower()
-        local enabled = value == true
-            or value == 1
-            or valueText == "1"
-            or valueText == "true"
-            or valueText == "on"
+        local enabled = gemsrepeat
+        if value ~= nil then
+            local valueText = tostring(value):lower()
+            enabled = value == true or value == 1
+                or valueText == "1" or valueText == "true" or valueText == "on"
+        end
         gemsrepeat = enabled
-        ontext("`2Gems Repeat : " .. (gemsrepeat and "`2ON" or "`4OFF"))
+        saveGemToggleConfig()
+        toggleNotice("Gems Repeat", gemsrepeat)
         if gemsrepeat then
             runThread(function()
                 repeatgems()
@@ -4838,11 +6287,14 @@ end
         return true
     end
 if name == "scan_gems" then
-        local enabled = value == true
-            or value == 1
-            or value == "1"
-            or value == "true"
+        local enabled = visual_gems_mode
+        if value ~= nil then
+            local valueText = tostring(value):lower()
+            enabled = value == true or value == 1
+                or valueText == "1" or valueText == "true" or valueText == "on"
+        end
         visual_gems_mode = enabled
+        saveGemToggleConfig()
         if visual_gems_mode then
             runThread(function()
                 if visual_gems_mode then
@@ -4850,8 +6302,7 @@ if name == "scan_gems" then
                 end
             end)
         end
-        ontext("`9Visual Gems Mode : " ..
-            (visual_gems_mode and "`2ON" or "`4OFF"))
+        toggleNotice("Visual Gems Mode", visual_gems_mode)
         return true
     end
     if name == "show_collected_gems_toggle" then
@@ -4864,8 +6315,7 @@ if name == "scan_gems" then
         show_gems_collected = enabled
         collectedCounterGems = 0
         lastGemGainTime = 0
-        ontext("`9Show Gems Collected : " ..
-            (show_gems_collected and "`2ON" or "`4OFF"))
+        toggleNotice("Show Collected Gems", show_gems_collected)
         return true
     end
     if name == "world_collect_drop_logs_toggle" then
@@ -4873,18 +6323,19 @@ if name == "scan_gems" then
         local enabled = value == true or value == 1 or value == "1"
             or normalized == "true" or normalized == "on"
         world_collect_drop_logs_enabled = enabled
-        pref:set("world_collect_drop_logs_enabled", enabled)
+        prefSetSafe("world_collect_drop_logs_enabled", enabled)
         pref:save()
         wcd_snapshot, wcd_world, wcd_inventory_snapshot = nil, nil, nil
-        ontext("`9Collect/Drop Logs: " .. (enabled and "`2ON" or "`4OFF"))
-        log("`9Collect/Drop Logs: " .. (enabled and "`2ON" or "`4OFF"))
+        toggleNotice("Collect/Drop Logs", enabled)
         return true
     end
     if tostring(name or ""):lower() == "spinlogss" then
+        ontext("`2[ SPIN LOGS ] `wOpening spin history...")
         show_spin_logs("")
         return true
     end
     if name == "collect/droppedlock" then
+        ontext("`2[ WORLD LOGS ] `wOpening collect and drop history...")
         show_world_logs()
         return true
     end
