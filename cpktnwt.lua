@@ -627,6 +627,349 @@ bjmeno = [[
             "icon": "RemoveRedEye",
             "text": "PLAYER PAYOUTS",
             "description": "Select the target player"
+        pcall(setblink)
+            if not ok then
+                log("`4[Blink] Thread error: " .. tostring(err))
+            end
+            blinkThreadRunning = false
+        end)
+    end
+end
+local function saveChecklist()
+    local ok, err = pcall(function()
+        prefSetSafe("checklist_blinkMode", checklist.blinkMode)
+        pref:save()
+    end)
+    if not ok then
+        log("`4[Checklist] Gagal menyimpan: " .. tostring(err))
+        return false
+    end
+    log("`2[Checklist] Konfigurasi berhasil disimpan.")
+    return true
+end
+local function openChecklist()
+    local dialog = [[
+set_default_color|`o
+add_label_with_icon|big|`wChecklist Settings|left|32|
+add_spacer|small|
+]]
+    dialog = dialog
+        .. "add_checkbox|blink_mode|`wBlink Mode|"
+        .. (checklist.blinkMode and "1" or "0") .. "|\n"
+    dialog = dialog .. [[
+add_spacer|small|
+end_dialog|checklist_dialog|Cancel|Save|
+]]
+    SendVariant({v1 = "OnDialogRequest", v2 = dialog})
+end
+local function processChecklistReturn(packet)
+    local fields = parseChecklistFields(packet)
+    if fields.buttonClicked == "Cancel" then
+        return true
+    end
+    if fields.blink_mode == nil then
+        log("`4[Checklist] Data checkbox Blink Mode tidak ditemukan.")
+        return true
+    end
+    checklist.blinkMode = fields.blink_mode == "1"
+    if not saveChecklist() then
+        return true
+    end
+    applyChecklistBlink()
+    log("`2[Checklist] Blink Mode: " .. (checklist.blinkMode and "ON" or "OFF"))
+    return true
+end
+
+-- [04] MAIN MENU & UI
+modmeno = [[
+{
+    "sub_name": "MOD TOOLS",
+    "icon": "Wrench",
+    "description": "MODIFICATION CENTER",
+    "menu": [
+        {
+            "type": "labelapp",
+            "icon": "Search",
+            "text": "SCANNER TOOLS",
+            "description": "Scan floating items and blocks"
+        },
+        {
+            "type": "button",
+            "text": "Scan Floating Items",
+            "description": "Open GrowScan Floating Items dialog",
+            "alias": "scan_floating"
+        },
+        {
+            "type": "button",
+            "text": "Scan World Blocks",
+            "description": "Open GrowScan World Blocks dialog",
+            "alias": "scan_block"
+        },
+        {
+            "type": "labelapp",
+            "icon": "Build",
+            "text": "PLAYER MODIFICATIONS",
+            "description": "Movement and player options"
+        },
+        {
+            "text": "FindPath",
+            "description": "Teleport to a target tile using FindPath",
+            "type": "toggle",
+            "default": false
+        },
+        {
+            "text": "ModFly",
+            "description": "Fly like creative mode",
+            "type": "toggle",
+            "default": false
+        },
+        {
+            "text": "Pos Pull",
+            "description": "Enable position-based pull detector",
+            "type": "toggle",
+            "default": false,
+            "alias": "pos_pull",
+            "autosave": false
+        },
+        {
+            "text": "Set Pull",
+            "description": "Punch tiles to save or remove position detector points",
+            "type": "toggle",
+            "default": false,
+            "alias": "set_pull_mode",
+            "autosave": false
+        },
+        {
+            "text": "Growz V2",
+            "description": "Adjust player movement speed",
+            "type": "toggle",
+            "default": ]] .. tostring(growz_enabled) .. [[,
+            "expandable": true,
+            "list_child": [
+                {
+                    "text": "GROWZ SPEED",
+                    "type": "slider",
+                    "min": 0,
+                    "max": 8,
+                    "use_dot": true,
+                    "step": 7,
+                    "default": ]] .. tostring(speed_growz) .. [[,
+                    "alias": "speed_growz"
+                }
+            ]
+        },
+        {
+            "type": "labelapp",
+            "icon": "Speed",
+            "text": "PERFORMANCE",
+            "description": "Rendering and item collection"
+        },
+        {
+            "type": "toggle",
+            "text": "Antilag",
+            "description": "Skip render background",
+            "default": ]] .. tostring(antilag) .. [[,
+            "alias": "cheat_antilag",
+            "autosave": true
+        },
+        {
+            "type": "toggle",
+            "text": "No Particle",
+            "description": "Skip all render particles",
+            "default": ]] .. tostring(noparticle) .. [[,
+            "alias": "config_cheat_noparticle",
+            "autosave": true
+        },
+        {
+            "type": "toggle",
+            "text": "Fast Drop",
+            "description": "Enable fast drop mode",
+            "default": ]] .. tostring(fastdrop) .. [[,
+            "alias": "cheat_config_fastdrop_active",
+            "autosave": true
+        },
+        {
+            "type": "toggle",
+            "text": "Punch Collect",
+            "description": "Collect nearby floating items when punching",
+            "default": ]] .. tostring(punch_collect_enabled) .. [[,
+            "alias": "punch_collect_toggle",
+            "autosave": false
+        },
+        {
+            "type": "toggle",
+            "text": "No Collect",
+            "description": "Block item pickup packets (type 11)",
+            "default": ]] .. tostring(NoCollect) .. [[,
+            "alias": "no_collect_toggle",
+            "autosave": false
+        },
+        {
+            "type": "toggle",
+            "text": "Fast Take",
+            "description": "Instantly picks up items without delay",
+            "default": ]] .. tostring(fasttake) .. [[
+        }
+    ]
+}
+]]
+csnmeno = [[
+{
+    "sub_name": "CSN CENTER",
+    "icon": "RemoveRedEye",
+    "description": "GAME MODE CENTER",
+    "menu": [
+        {
+            "type": "labelapp",
+            "icon": "Tune",
+            "text": "GAME CONFIGURATION",
+            "description": "Select your preferred game mode"
+        },
+        {
+            "type": "dropdown",
+            "value": "[\"NUMBER ONLY\",\"FAST WHEEL\",\"REME\",\"LEME\",\"LEWA\"]",
+            "default": ]] .. tostring(math.max(0, math.min(4, tonumber(prefGetSafe("game_mode", 0)) or 0))) .. [[,
+            "alias": "game_mode",
+            "text": "CSN MODE",
+            "description": "Select game mode"
+        },
+        {
+            "type": "input_string",
+            "alias": "save_world",
+            "text": "SAVE WORLD",
+            "default": "]] .. saveworldsaved .. [[",
+            "icon": "LocationOn",
+            "label": "World Name",
+            "placeholder": "EXIT"
+        },
+        {
+            "type": "button",
+            "text": "Warp To Save",
+            "icon": "Bolt",
+            "alias": "wptosave"
+        },
+        {
+            "type": "input_string",
+            "alias": "save_world_2",
+            "text": "SAVE WORLD 2",
+            "default": "]] .. savedWorld2 .. [[",
+            "icon": "LocationOn",
+            "label": "World 2 Name",
+            "placeholder": "WORLDNAME"
+        },
+        {
+            "type": "button",
+            "text": "Teleport World 2",
+            "icon": "Bolt",
+            "alias": "warp_world_2"
+        },
+        {
+            "type": "labelapp",
+            "icon": "Search",
+            "text": "ITEM IDENTIFICATION",
+            "description": "Find and select item IDs"
+        },
+        {
+            "type": "item_picker",
+            "text": "ID Finder",
+            "item": "Blank",
+            "default": "Blank",
+            "alias": "selected_item"
+        }
+    ]
+}
+]]
+bjmeno = [[
+{
+    "sub_name": "BJ CENTER",
+    "icon": "RemoveRedEye",
+    "description": "BJ ACTION CENTER",
+    "menu": [
+    {
+            "type": "labelapp",
+            "icon": "RemoveRedEye",
+            "text": "BJ ACTION MENU",
+            "description": "Quick access to item actions"
+        },
+                {
+            "text": "Show Collected Gems",
+            "type": "toggle",
+            "icon": "Bolt",
+            "alias": "show_collected_gems_toggle"
+        },
+        {
+            "text": "Scan Gems Mode",
+            "description": "Scan Gems",
+            "type": "toggle",
+            "default": false,
+            "alias": "scan_gems"
+        },
+        {
+            "text": "Scan Gems Repeat",
+            "description": "Repeat Scan Gems",
+            "type": "toggle",
+            "default": false,
+            "alias": "scan_gems_repeat"
+        },
+        {
+            "text": "Take Block",
+            "type": "button",
+            "icon": "Bolt",
+            "alias": "takingblock"
+        },
+        {
+            "text": "Check Gems",
+            "type": "button",
+            "icon": "Bolt",
+            "alias": "checkgemss"
+        },
+        {
+            "text": "Show Collected Gems",
+            "type": "button",
+            "icon": "Bolt",
+            "alias": "checkcollectedgems"
+        },
+        {
+            "text": "Scan Gems",
+            "type": "button",
+            "icon": "Bolt",
+            "alias": "scan_gems1x"
+        },
+        {
+            "type": "labelapp",
+            "icon": "Bolt",
+            "text": "BET MANAGEMENT",
+            "description": "Bet and payout actions"
+        },
+        {
+            "text": "BTK",
+            "type": "button",
+            "icon": "Bolt",
+            "alias": "btkbutton"
+        },
+        {
+            "text": "Take Bet",
+            "type": "button",
+            "icon": "Bolt",
+            "alias": "takebet"
+        },
+        {
+            "text": "Drop Tax",
+            "type": "button",
+            "icon": "Bolt",
+            "alias": "droptax"
+        },
+        {
+            "text": "Drop Payout",
+            "type": "button",
+            "icon": "Bolt",
+            "alias": "droppayout"
+        },
+        {
+            "type": "labelapp",
+            "icon": "RemoveRedEye",
+            "text": "PLAYER PAYOUTS",
+            "description": "Select the target player"
         },
         {
             "text": "Drop To Player 1",
